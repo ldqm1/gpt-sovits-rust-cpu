@@ -1,0 +1,34 @@
+[package]
+name = "gpt_sovits_rs"
+version = "0.1.0"
+edition = "2021"
+description = "GPT-SoVITS v2/v2ProPlus 仅推理 Rust 实现（ONNX Runtime 后端），对照验证计划见 REFACTOR_VERIFICATION_PLAN.md"
+
+[dependencies]
+# 推理后端（ONNX Runtime Rust 绑定；运行时通过 ORT_DYLIB_PATH 指向项目 runtime 的 onnxruntime.dll）
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-19"] }
+ndarray = "0.17"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.10"
+
+# HTTP API（api_v2.py 兼容）
+axum = { version = "0.7", features = ["macros"] }
+reqwest = { version = "0.12", features = ["json"] }
+tokio = { version = "1", features = ["full"] }
+
+# 音频
+symphonia = { version = "0.5", features = ["wav", "mp3", "flac"] }
+rustfft = "6"
+
+# 数值/测试
+approx = "0.5"
+zip = "2"
+
+
+[profile.release]
+opt-level = 3
