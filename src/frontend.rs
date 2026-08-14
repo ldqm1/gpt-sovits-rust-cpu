@@ -58,10 +58,10 @@ impl FrontendClient {
         resp["dir"].as_str().map(|s| s.to_string())
             .ok_or_else(|| anyhow::anyhow!("export_sovits 失败: {resp}"))
     }
-    pub async fn ref_audio(&self, path: &str) -> Result<RefFeature> {
+    pub async fn ref_audio(&self, path: &str, version: &str) -> Result<RefFeature> {
         let resp = reqwest::Client::new()
             .post(format!("{}/ref", self.base))
-            .json(&serde_json::json!({"audio_path": path}))
+            .json(&serde_json::json!({"audio_path": path, "version": version}))
             .send().await?
             .error_for_status()?
             .json::<RefFeature>().await.map_err(|e| anyhow::anyhow!("ref json: {e}"))?;

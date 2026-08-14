@@ -114,7 +114,7 @@ impl ArModel {
             d.to_vec()
         };
         loop {
-            // 1. 采样
+            // 1. 采样（与 Python infer_panel_naive 一致：idx<11 时去掉 EOS 列，禁止早停）
             let truncated = idx < 11;
             let probs = logits_to_probs(&cur_logits, &y, top_k, top_p, temperature, repetition_penalty, truncated);
             let token = gumbel_sample(&probs, rng);
@@ -185,6 +185,7 @@ pub fn logits_to_probs(
     repetition_penalty: f32,
     truncated: bool,
 ) -> Vec<f32> {
+    // truncated == Python infer_panel_naive 的 `logits = logits[:, :-1]`（idx<11 去 EOS 列）
     let end = if truncated { 1024 } else { 1025 };
     let mut lg: Vec<f32> = logits[..end].to_vec();
     // repetition_penalty（numpy 语义：gather 原始值统一计算再 scatter）
@@ -199,15 +200,17 @@ pub fn logits_to_probs(
     }
     // top_p（nucleus）
     if top_p < 1.0 {
+        // 与 Python 一致：cum_probs = cumsum(softmax(sorted_logits))，用归一化概率
         let mut idx: Vec<usize> = (0..end).collect();
         idx.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap());
         let max_lg = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let total: f32 = lg.iter().map(|&v| if v == f32::NEG_INFINITY { 0.0 } else { (v - max_lg).exp() }).sum();
         let mut cum = 0.0f32;
         let mut remove = vec![false; end];
         let mut kept = 0usize;
         for &i in idx.iter() {
-            let pp = (lg[i] - max_lg).exp();
-            cum += pp;
+            let p = if lg[i] == f32::NEG_INFINITY { 0.0 } else { (lg[i] - max_lg).exp() / total };
+            cum += p;
             if cum > top_p && kept >= 1 {
                 remove[i] = true;
             } else {
