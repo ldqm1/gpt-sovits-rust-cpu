@@ -287,7 +287,7 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     let mask = ArModel::build_mask(n, p, 16);
     // 流式参数（与 api_v2/TTS.py streaming 一致）；CHUNK 可用环境变量 STREAM_CHUNK 覆盖（测试生成速率用）
     let chunk_env = std::env::var("STREAM_CHUNK").ok().and_then(|v| v.parse::<usize>().ok());
-    let CHUNK: usize = chunk_env.unwrap_or(32); // min_chunk_length
+    let CHUNK: usize = chunk_env.unwrap_or(24); // min_chunk_length
     const OVERLAP: usize = 2; // overlap_length（语义 token）
     const UP_RATE: usize = 1280; // semantic_frame_rate 25hz -> 每 token 1280 样本
     let overlap_size = OVERLAP * UP_RATE; // 2560
@@ -431,7 +431,42 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         }
     });
 
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    // 节奏化发送 v2：预缓冲 PREBUFFER_MS 后"生成多少发多少"（匹配生成速率，杜绝缓冲耗尽）
+    // 生成快于播放时按播放时钟限速（≤1x）；生成慢于播放时发一块走一块（播放连续性优先，代价是总时长拉长）
+    let prebuffer_ms: u64 = std::env::var("PREBUFFER_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
+    let prebuffer_bytes: usize = (32000 * 2 * prebuffer_ms as usize) / 1000;
+    let (ptx, prx) = tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        use std::collections::VecDeque;
+        let mut buf: VecDeque<u8> = VecDeque::new();
+        let mut rx = rx;
+        // 阶段1：预缓冲（header 也先入缓冲，开播时一并发出）
+        while buf.len() < prebuffer_bytes {
+            match rx.recv().await {
+                Some(Ok(b)) => buf.extend(b.into_iter()),
+                Some(Err(_)) => break,
+                None => break,
+            }
+        }
+        let mut done = buf.len() < prebuffer_bytes;
+        eprintln!("[PACE] prebuffer: {} bytes (target {}) done={}", buf.len(), prebuffer_bytes, done);
+        // 阶段2：预缓冲完成，先发 header（如果 buf 开头是 header 44B）
+        if !done {
+            // 发 buffer 中已积攒的预缓冲音频（保证客户端开播即有 PREBUFFER 秒）
+            let first: Vec<u8> = buf.drain(..).collect();
+            if ptx.send(Ok(axum::body::Bytes::from(first))).await.is_err() { return; }
+        }
+        // 阶段3：边生成边发（生成多少发多少）；若生成速率 > 播放，受 channel 背压天然限速
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(b) => {
+                    if ptx.send(Ok(b)).await.is_err() { return; }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(prx);
     let ct = "audio/wav";
     ([(axum::http::header::CONTENT_TYPE, ct)], axum::body::Body::from_stream(stream)).into_response()
 }
