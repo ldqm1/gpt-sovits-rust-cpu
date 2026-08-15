@@ -287,7 +287,7 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     let mask = ArModel::build_mask(n, p, 16);
     // 流式参数（与 api_v2/TTS.py streaming 一致）；CHUNK 可用环境变量 STREAM_CHUNK 覆盖（测试生成速率用）
     let chunk_env = std::env::var("STREAM_CHUNK").ok().and_then(|v| v.parse::<usize>().ok());
-    let CHUNK: usize = chunk_env.unwrap_or(16); // min_chunk_length
+    let CHUNK: usize = chunk_env.unwrap_or(32); // min_chunk_length
     const OVERLAP: usize = 2; // overlap_length（语义 token）
     const UP_RATE: usize = 1280; // semantic_frame_rate 25hz -> 每 token 1280 样本
     let overlap_size = OVERLAP * UP_RATE; // 2560

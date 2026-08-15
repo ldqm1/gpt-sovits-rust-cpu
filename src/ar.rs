@@ -30,7 +30,7 @@ pub struct ArOutput {
 fn load_session(path: &str) -> Result<Session> {
     let builder = ort_ok(Session::builder())?;
     // 实验：AR 逐步推理小矩阵，intra_op=1 减少线程调度开销
-    let ar_threads: String = std::env::var("AR_THREADS").unwrap_or("1".to_string());
+    let ar_threads: String = std::env::var("AR_THREADS").unwrap_or("4".to_string());
     let builder = ort_ok(builder.with_config_entry("session.intra_op.num_threads", &ar_threads))?;
     let mut builder = ort_ok(builder.with_execution_providers([CPU::default().build()]))?;
     ort_ok(builder.commit_from_file(path))
