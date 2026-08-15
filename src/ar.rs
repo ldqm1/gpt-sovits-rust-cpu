@@ -170,6 +170,120 @@ impl ArModel {
         let pred_semantic: Vec<i64> = y[p..].to_vec();
         Ok(ArOutput { logits: logits_all, tokens, pred_semantic, gen_len })
     }
+
+    /// 流式生成：与 generate 相同循环，但每生成 chunk_len 个语义 token 回调 on_chunk。
+    /// on_chunk(tokens, is_final)：tokens 为该块的语义 token；最后一块 is_final=true（含 EOS 前的剩余）。
+    pub fn generate_streaming(
+        &mut self,
+        phones: &[i64],
+        bert: &[f32],
+        prompts: &[i64],
+        mask: &[bool],
+        top_k: Option<usize>,
+        top_p: f32,
+        temperature: f32,
+        repetition_penalty: f32,
+        early_stop_num: i64,
+        chunk_len: usize,
+        mut on_chunk: impl FnMut(&[i64], bool) -> anyhow::Result<()>,
+        rng: &mut impl rand::Rng,
+    ) -> Result<ArOutput> {
+        let n = phones.len();
+        let p = prompts.len();
+        let l = n + p;
+        let phones_t = Tensor::from_array(Array::from_shape_vec((1usize, n), phones.to_vec())?)?;
+        let bert_t = Tensor::from_array(Array::from_shape_vec((1usize, 1024, n), bert.to_vec())?)?;
+        let prompts_t = Tensor::from_array(Array::from_shape_vec((1usize, p), prompts.to_vec())?)?;
+        let mask_t = Tensor::from_array(Array::from_shape_vec(
+            (1usize, self.num_head, l, l),
+            mask.to_vec(),
+        )?)?;
+        let outputs = ort_ok(self.prompt.run(ort::inputs![
+            "phones" => phones_t,
+            "bert" => bert_t,
+            "prompts" => prompts_t,
+            "attn_mask" => mask_t,
+        ]))?;
+        let mut tokens: Vec<i64> = Vec::new();
+        let mut y: Vec<i64> = prompts.to_vec();
+        let mut k_data: Vec<Vec<f32>> = Vec::new();
+        let mut v_data: Vec<Vec<f32>> = Vec::new();
+        for i in 0..self.num_layers {
+            let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
+            k_data.push(kd.to_vec());
+            let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
+            v_data.push(vd.to_vec());
+        }
+        let mut gen_len = 0usize;
+        let mut stop = false;
+        let mut idx: i64 = 0;
+        let mut cur_logits: Vec<f32> = {
+            let (_, d) = outputs[0].try_extract_tensor::<f32>()?;
+            d.to_vec()
+        };
+        let mut chunk_buf: Vec<i64> = Vec::new();
+        loop {
+            let truncated = idx < 11;
+            let probs = logits_to_probs(&cur_logits, &y, top_k, top_p, temperature, repetition_penalty, truncated);
+            let token = gumbel_sample(&probs, rng);
+            tokens.push(token);
+            y.push(token);
+            chunk_buf.push(token);
+            gen_len = y.len() - p;
+            if early_stop_num != -1 && gen_len as i64 > early_stop_num {
+                stop = true;
+            }
+            if token == self.eos {
+                stop = true;
+                y.pop();
+                chunk_buf.pop();
+                gen_len = y.len() - p;
+            }
+            if idx == 1499 {
+                stop = true;
+            }
+            // chunk 满或停止时回调
+            if stop || chunk_buf.len() >= chunk_len {
+                if !chunk_buf.is_empty() {
+                    on_chunk(&chunk_buf, stop)?;
+                    chunk_buf.clear();
+                } else if stop {
+                    on_chunk(&[], true)?;
+                }
+            }
+            if stop {
+                break;
+            }
+            let token_t = Tensor::from_array(Array::from_shape_vec((1usize, 1), vec![token])?)?;
+            let pos_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![p as i64 + idx])?)?;
+            let cur_len = l + idx as usize;
+            let mut feed: Vec<(String, SessionInputValue)> = Vec::with_capacity(2 + 2 * self.num_layers);
+            feed.push(("token".into(), token_t.into()));
+            feed.push(("pos".into(), pos_t.into()));
+            for i in 0..self.num_layers {
+                let kt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &k_data[i][..]))?;
+                let vt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &v_data[i][..]))?;
+                feed.push((format!("in_k_{i}"), kt.into()));
+                feed.push((format!("in_v_{i}"), vt.into()));
+            }
+            {
+                let step_outputs = ort_ok(self.step.run(feed))?;
+                let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
+                cur_logits = d.to_vec();
+                k_data.clear();
+                v_data.clear();
+                for i in 0..self.num_layers {
+                    let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
+                    k_data.push(kd.to_vec());
+                    let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
+                    v_data.push(vd.to_vec());
+                }
+            }
+            idx += 1;
+        }
+        let pred_semantic: Vec<i64> = y[p..].to_vec();
+        Ok(ArOutput { logits: Vec::new(), tokens, pred_semantic, gen_len })
+    }
 }
 
 /// logits_to_probs：复刻 Python AR/models/utils.py（单行）

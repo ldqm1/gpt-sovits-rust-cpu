@@ -24,6 +24,8 @@ pub struct SoVitsDecoder {
     part2: Option<Session>,
     ge1: Option<Session>,
     enc1: Option<Session>,
+    stream_prompt: Option<Session>,
+    stream_step: Option<Session>,
     ge_cache: std::sync::Mutex<HashMap<u64, Vec<f32>>>, // refer+sv 内容 hash -> ge（多参考重复参考时复用）
 }
 
@@ -85,6 +87,7 @@ impl SoVitsDecoder {
             dir: dir.to_string_lossy().to_string(),
             n1: n1.to_string(), n2: n2.to_string(), ng: ng.to_string(), ne: ne.to_string(),
             part1: None, part2: None, ge1: None, enc1: None,
+            stream_prompt: None, stream_step: None,
             ge_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -95,6 +98,8 @@ impl SoVitsDecoder {
             let p = std::path::Path::new(dir).join(name);
             anyhow::ensure!(p.exists(), "{} 不存在（需先导出拆图）", p.display());
             let b = ort_ok(Session::builder())?;
+            // 实验：禁用图优化（排查动态 Slice/overlap 在优化下的差异）
+            let b = ort_ok(b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable))?;
             let mut b = ort_ok(b.with_execution_providers([CPU::default().build()]))?;
             *slot = Some(ort_ok(b.commit_from_file(p.to_str().ok_or_else(|| anyhow::anyhow!("bad path"))?))?);
         }
@@ -282,5 +287,70 @@ impl SoVitsDecoder {
         let out2 = ort_ok(p2.run(ort::inputs!["y" => y_t, "ge" => ge_t2, "noise" => noise_t]))?;
         let (_sh, data) = out2[0].try_extract_tensor::<f32>()?;
         Ok(data.to_vec())
+    }
+    /// 真流式：首块解码（无 result_length/overlap_frames）-> (audio, latent)
+    pub fn decode_stream_prompt(
+        &mut self,
+        codes: &[i64],
+        text: &[i64],
+        refer: &[f32],
+        sv_emb: &[f32],
+        noise: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        Self::ensure_loaded(&self.dir, &mut self.stream_prompt, "sovits_stream_prompt.onnx")?;
+        let sp = self.stream_prompt.as_mut().unwrap();
+        let l = codes.len();
+        let n = text.len();
+        let t = refer.len() / 1025;
+        let codes_t = Tensor::from_array(Array::from_shape_vec((1usize, 1, l), codes.to_vec())?)?;
+        let text_t = Tensor::from_array(Array::from_shape_vec((1usize, n), text.to_vec())?)?;
+        let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, t), refer.to_vec())?)?;
+        let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), sv_emb.to_vec())?)?;
+        let noise_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, noise.len() / 192), noise.to_vec())?)?;
+        let out = ort_ok(sp.run(ort::inputs![
+            "codes" => codes_t, "text" => text_t, "refer" => refer_t, "sv_emb" => sv_t, "noise" => noise_t,
+        ]))?;
+        let (_s0, audio) = out[0].try_extract_tensor::<f32>()?;
+        let (_s1, latent) = out[1].try_extract_tensor::<f32>()?;
+        Ok((audio.to_vec(), latent.to_vec()))
+    }
+
+    /// 真流式：后续块解码 -> (audio, latent)。overlap_frames 为上次 latent 尾部 2*overlap 帧。
+    pub fn decode_stream_step(
+        &mut self,
+        codes: &[i64],
+        text: &[i64],
+        refer: &[f32],
+        sv_emb: &[f32],
+        noise: &[f32],
+        result_length: i64,
+        overlap_frames: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        Self::ensure_loaded(&self.dir, &mut self.stream_step, "sovits_stream_step.onnx")?;
+        let ss = self.stream_step.as_mut().unwrap();
+        let l = codes.len();
+        let n = text.len();
+        let t = refer.len() / 1025;
+        let ov = overlap_frames.len() / 192;
+        let codes_t = Tensor::from_array(Array::from_shape_vec((1usize, 1, l), codes.to_vec())?)?;
+        let text_t = Tensor::from_array(Array::from_shape_vec((1usize, n), text.to_vec())?)?;
+        let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, t), refer.to_vec())?)?;
+        let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), sv_emb.to_vec())?)?;
+        let noise_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, noise.len() / 192), noise.to_vec())?)?;
+        let rl_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![result_length])?)?;
+        let of_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, ov), overlap_frames.to_vec())?)?;
+        let feed: Vec<(String, SessionInputValue)> = vec![
+            ("codes".into(), codes_t.into()),
+            ("text".into(), text_t.into()),
+            ("refer".into(), refer_t.into()),
+            ("sv_emb".into(), sv_t.into()),
+            ("noise".into(), noise_t.into()),
+            ("result_length".into(), rl_t.into()),
+            ("overlap_frames".into(), of_t.into()),
+        ];
+        let out = ss.run(feed).map_err(|e| anyhow::anyhow!("step run err: {e}"))?;
+        let (_s0, audio) = out[0].try_extract_tensor::<f32>()?;
+        let (_s1, latent) = out[1].try_extract_tensor::<f32>()?;
+        Ok((audio.to_vec(), latent.to_vec()))
     }
 }
