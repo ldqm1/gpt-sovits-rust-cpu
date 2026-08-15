@@ -285,8 +285,9 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     phones.extend_from_slice(&text_phones);
     let p = prompts.len();
     let mask = ArModel::build_mask(n, p, 16);
-    // 流式参数（与 api_v2/TTS.py streaming 一致）
-    const CHUNK: usize = 16; // min_chunk_length
+    // 流式参数（与 api_v2/TTS.py streaming 一致）；CHUNK 可用环境变量 STREAM_CHUNK 覆盖（测试生成速率用）
+    let chunk_env = std::env::var("STREAM_CHUNK").ok().and_then(|v| v.parse::<usize>().ok());
+    let CHUNK: usize = chunk_env.unwrap_or(16); // min_chunk_length
     const OVERLAP: usize = 2; // overlap_length（语义 token）
     const UP_RATE: usize = 1280; // semantic_frame_rate 25hz -> 每 token 1280 样本
     let overlap_size = OVERLAP * UP_RATE; // 2560
@@ -299,11 +300,23 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     let req_rp = req.repetition_penalty;
     let state2 = state.clone();
     let send_header = media == "wav";
-    // 推理是同步阻塞的：用 std 线程执行，blocking_send 在线程内安全（不能在 tokio runtime 内 block）
+    // 真流式流水线：线程A = AR 生成 tokens → 有界 channel；线程B = SoVITS 逐块解码 + SOLA + 发送
+    // （AR 与 SoVITS 并行：SoVITS 不再阻塞 AR，吞吐由较慢一方决定；AR ~34ms/token < 播放预算 40ms/token，可实时）
+    let (tok_tx, tok_rx) = std::sync::mpsc::sync_channel::<(Vec<i64>, bool)>(8);
+    let tx_a = tx.clone();
+    let state_a = state2.clone();
+    // 线程 B 用克隆副本（线程 A move 原始值）
+    let phones_b = phones.clone();
+    let refer_b = refer.clone();
+    let sv_emb_b = sv_emb.clone();
+    let bert_b = bert.clone();
+    let prompts_b = prompts.clone();
+    let mask_b = mask.clone();
+    // 线程 A：AR
     std::thread::spawn(move || {
         if send_header {
             let hdr = pack_wav_header_only(32000);
-            if tx.blocking_send(Ok(axum::body::Bytes::from(hdr))).is_err() {
+            if tx_a.blocking_send(Ok(axum::body::Bytes::from(hdr))).is_err() {
                 return;
             }
         }
@@ -312,11 +325,27 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         } else {
             Box::new(rand::thread_rng())
         };
-        let mut ar = match state2.ar.lock() {
+        let mut ar = match state_a.ar.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        let mut dec = match state2.sovits.lock() {
+        let gen_res = ar.generate_streaming(
+            &phones, &bert, &prompts, &mask,
+            Some(req_top_k), req_top_p, req_temperature,
+            req_rp, 50 * 54, CHUNK,
+            |ct, is_final| {
+                // 只发 token 块，不阻塞 AR（有界 channel，SoVITS 稍慢时会自然背压）
+                tok_tx.send((ct.to_vec(), is_final)).map_err(|_| anyhow::anyhow!("tok channel closed"))?;
+                Ok(())
+            },
+            &mut rng,
+        );
+        let _ = gen_res;
+    });
+    // 线程 B：SoVITS
+    let state_b = state2;
+    std::thread::spawn(move || {
+        let mut dec = match state_b.sovits.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
@@ -325,87 +354,83 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         let mut last_latent: Option<Vec<f32>> = None;
         let mut last_audio: Option<Vec<f32>> = None;
         let mut chunk_cnt: i64 = 0;
-        let gen_res = ar.generate_streaming(
-            &phones, &bert, &prompts, &mask,
-            Some(req_top_k), req_top_p, req_temperature,
-            req_rp, 50 * 54, CHUNK,
-            |ct, is_final| {
-                prev.extend_from_slice(ct);
-                let chunk_len = ct.len();
-                chunk_cnt += 1;
-                // 噪声：首块 2*len(prev)，后续 (chunk_len+OVERLAP)*2 帧（闭包内独立 rng，避免与外部借用冲突）
-                let nlen = if is_first { 2 * prev.len() } else { (chunk_len + OVERLAP) * 2 };
-                let mut noise = vec![0.0f32; 192 * nlen];
-                {
-                    let mut crng: Box<dyn rand::RngCore> = if req_seed >= 0 {
-                        Box::new(rand::rngs::StdRng::seed_from_u64((req_seed + 1 + chunk_cnt) as u64))
-                    } else {
-                        Box::new(rand::thread_rng())
-                    };
-                    for v in noise.iter_mut() {
-                        let u1: f64 = crng.gen_range(1e-12..1.0);
-                        let u2: f64 = crng.gen_range(0.0..1.0);
-                        *v = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
-                    }
-                }
-                let (audio, latent) = if is_first {
-                    match dec.decode_stream_prompt(&prev, &phones, &refer, &sv_emb, &noise) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(()), // 解码失败：终止流
-                    }
+        while let Ok((ct, is_final)) = tok_rx.recv() {
+            let chunk_t0 = std::time::Instant::now();
+            prev.extend_from_slice(&ct);
+            let chunk_len = ct.len();
+            chunk_cnt += 1;
+            // 噪声：首块 2*len(prev)，后续 (chunk_len+OVERLAP)*2 帧（闭包内独立 rng，避免与外部借用冲突）
+            let nlen = if is_first { 2 * prev.len() } else { (chunk_len + OVERLAP) * 2 };
+            let mut noise = vec![0.0f32; 192 * nlen];
+            {
+                let mut crng: Box<dyn rand::RngCore> = if req_seed >= 0 {
+                    Box::new(rand::rngs::StdRng::seed_from_u64((req_seed + 1 + chunk_cnt) as u64))
                 } else {
-                    let rl = (chunk_len + OVERLAP) as i64 * 2;
-                    // overlap_frames：上一块 latent 尾 4 帧（交错，Python reshape(1,192,-1)[:,:,-4:].reshape(-1)）
-                    let of = last_latent.as_ref().map(|gl| {
-                        let fl = gl.len() / 192;
-                        let mut o = Vec::with_capacity(192 * 4);
-                        for c in 0..192 {
-                            o.extend_from_slice(&gl[c * fl + fl - 4..c * fl + fl]);
-                        }
-                        o
-                    });
-                    match dec.decode_stream_step(&prev, &phones, &refer, &sv_emb, &noise, rl, of.as_deref().unwrap()) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(()), // 解码失败：终止流
+                    Box::new(rand::thread_rng())
+                };
+                for v in noise.iter_mut() {
+                    let u1: f64 = crng.gen_range(1e-12..1.0);
+                    let u2: f64 = crng.gen_range(0.0..1.0);
+                    *v = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
+                }
+            }
+            let (audio, latent) = if is_first {
+                match dec.decode_stream_prompt(&prev, &phones_b, &refer_b, &sv_emb_b, &noise) {
+                    Ok(v) => v,
+                    Err(_) => return, // 解码失败：终止流
+                }
+            } else {
+                let rl = (chunk_len + OVERLAP) as i64 * 2;
+                // overlap_frames：上一块 latent 尾 4 帧（交错，Python reshape(1,192,-1)[:,:,-4:].reshape(-1)）
+                let of = last_latent.as_ref().map(|gl| {
+                    let fl = gl.len() / 192;
+                    let mut o = Vec::with_capacity(192 * 4);
+                    for c in 0..192 {
+                        o.extend_from_slice(&gl[c * fl + fl - 4..c * fl + fl]);
                     }
-                };
-                // 音频块拼接（TTS.py streaming 语义）
-                let audio_chunk_: Vec<f32> = if is_first && !is_final {
-                    audio[..audio.len() - overlap_size].to_vec()
-                } else if !is_first && !is_final {
-                    let last = last_audio.as_ref().unwrap();
-                    let sola = sola_algorithm(last, &audio, overlap_size);
-                    sola[last.len() - overlap_size..sola.len() - overlap_size].to_vec()
-                } else if !is_first && is_final {
-                    let last = last_audio.as_ref().unwrap();
-                    let sola = sola_algorithm(last, &audio, overlap_size);
-                    sola[last.len() - overlap_size..].to_vec()
-                } else {
-                    audio.clone()
-                };
-                // 逐块归一化 + int16（TTS.py audio_postprocess：每块 max>1 才归一）
-                let maxx = audio_chunk_.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                let norm: Vec<f32> = if maxx > 1.0 {
-                    audio_chunk_.iter().map(|&v| v / maxx).collect()
-                } else {
-                    audio_chunk_
-                };
-                let mut pcm = Vec::with_capacity(norm.len() * 2);
-                for &v in &norm {
-                    pcm.extend_from_slice(&((v * 32768.0) as i16).to_le_bytes());
+                    o
+                });
+                match dec.decode_stream_step(&prev, &phones_b, &refer_b, &sv_emb_b, &noise, rl, of.as_deref().unwrap()) {
+                    Ok(v) => v,
+                    Err(_) => return, // 解码失败：终止流
                 }
-                if tx.blocking_send(Ok(axum::body::Bytes::from(pcm))).is_err() {
-                    return Ok(());
-                }
-                last_latent = Some(latent);
-                last_audio = Some(audio);
-                is_first = false;
-                Ok(())
-            },
-            &mut rng,
-        );
-        let _ = gen_res;
+            };
+            // 音频块拼接（TTS.py streaming 语义）
+            let audio_chunk_: Vec<f32> = if is_first && !is_final {
+                audio[..audio.len() - overlap_size].to_vec()
+            } else if !is_first && !is_final {
+                let last = last_audio.as_ref().unwrap();
+                let sola = sola_algorithm(last, &audio, overlap_size);
+                sola[last.len() - overlap_size..sola.len() - overlap_size].to_vec()
+            } else if !is_first && is_final {
+                let last = last_audio.as_ref().unwrap();
+                let sola = sola_algorithm(last, &audio, overlap_size);
+                sola[last.len() - overlap_size..].to_vec()
+            } else {
+                audio.clone()
+            };
+            let chunk_el = chunk_t0.elapsed().as_millis();
+            eprintln!("[STREAM] chunk={} tok={} final={} audio_s={} gen_ms={} out_s={}", chunk_cnt, chunk_len, is_final, audio.len(), chunk_el, audio_chunk_.len());
+            // 逐块归一化 + int16（TTS.py audio_postprocess：每块 max>1 才归一）
+            let maxx = audio_chunk_.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let norm: Vec<f32> = if maxx > 1.0 {
+                audio_chunk_.iter().map(|&v| v / maxx).collect()
+            } else {
+                audio_chunk_
+            };
+            let mut pcm = Vec::with_capacity(norm.len() * 2);
+            for &v in &norm {
+                pcm.extend_from_slice(&((v * 32768.0) as i16).to_le_bytes());
+            }
+            if tx.blocking_send(Ok(axum::body::Bytes::from(pcm))).is_err() {
+                return;
+            }
+            last_latent = Some(latent);
+            last_audio = Some(audio);
+            is_first = false;
+        }
     });
+
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let ct = "audio/wav";
     ([(axum::http::header::CONTENT_TYPE, ct)], axum::body::Body::from_stream(stream)).into_response()

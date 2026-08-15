@@ -98,8 +98,10 @@ impl SoVitsDecoder {
             let p = std::path::Path::new(dir).join(name);
             anyhow::ensure!(p.exists(), "{} 不存在（需先导出拆图）", p.display());
             let b = ort_ok(Session::builder())?;
-            // 实验：禁用图优化（排查动态 Slice/overlap 在优化下的差异）
-            let b = ort_ok(b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable))?;
+            // 之前为排查动态 Slice/overlap 差异临时禁用图优化；mismatch 已修复（of 布局），恢复默认优化以提速
+            let b = ort_ok(b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::All))?;
+            let sovits_threads: String = std::env::var("SOVITS_THREADS").unwrap_or("8".to_string());
+            let b = ort_ok(b.with_config_entry("session.intra_op.num_threads", &sovits_threads))?;
             let mut b = ort_ok(b.with_execution_providers([CPU::default().build()]))?;
             *slot = Some(ort_ok(b.commit_from_file(p.to_str().ok_or_else(|| anyhow::anyhow!("bad path"))?))?);
         }
