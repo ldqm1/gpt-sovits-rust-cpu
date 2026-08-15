@@ -4,6 +4,7 @@
 //! speed != 1 时走拆图路径：part1 输出 encoder2 的 y，Rust 线性插值（F.interpolate linear 复刻）
 //! 到 int(2L/speed)+1，part2 完成 proj+flow+dec。
 use anyhow::Result;
+use std::collections::HashMap;
 use ndarray::Array;
 use ort::ep::CPU;
 use ort::session::{Session, SessionInputValue};
@@ -17,10 +18,31 @@ fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
 
 pub struct SoVitsDecoder {
     session: Session,
+    dir: String, // 拆图目录（懒加载用）
+    n1: String, n2: String, ng: String, ne: String, // 拆图文件名（v2/v2ProPlus 变体）
     part1: Option<Session>,
     part2: Option<Session>,
     ge1: Option<Session>,
     enc1: Option<Session>,
+    ge_cache: std::sync::Mutex<HashMap<u64, Vec<f32>>>, // refer+sv 内容 hash -> ge（多参考重复参考时复用）
+}
+
+/// refer+sv_emb 内容的简单内容 hash（用于 ge 缓存 key）
+fn ge_hash(refer: &[f32], sv: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(refer.len() as u64);
+    mix(sv.len() as u64);
+    for &v in refer.iter().step_by(7).take(400) {
+        mix(v.to_bits() as u64);
+    }
+    for &v in sv.iter().step_by(31).take(100) {
+        mix(v.to_bits() as u64);
+    }
+    h
 }
 
 /// 复刻 torch F.interpolate(x, size=out_len, mode='linear') (align_corners=False)
@@ -51,25 +73,32 @@ impl SoVitsDecoder {
         let builder = ort_ok(Session::builder())?;
         let mut builder = ort_ok(builder.with_execution_providers([CPU::default().build()]))?;
         let session = ort_ok(builder.commit_from_file(model_path))?;
-        let dir = std::path::Path::new(model_path).parent().map(|d| d.to_path_buf());
+        let dir = std::path::Path::new(model_path).parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let is_v2 = model_path.contains("_v2");
         let (n1, n2, ng, ne) = if is_v2 {
             ("sovits_part1_v2.onnx", "sovits_part2_v2.onnx", "sovits_ge1_v2.onnx", "sovits_enc1_v2.onnx")
         } else {
             ("sovits_part1.onnx", "sovits_part2.onnx", "sovits_ge1.onnx", "sovits_enc1.onnx")
         };
-        let load = |name: &str| -> Option<Session> {
-            let p = dir.as_ref()?.join(name);
-            if !p.exists() { return None; }
-            let b = ort_ok(Session::builder()).ok()?;
-            let mut b = ort_ok(b.with_execution_providers([CPU::default().build()])).ok()?;
-            ort_ok(b.commit_from_file(p.to_str()?)).ok()
-        };
-        let part1 = load(n1);
-        let part2 = load(n2);
-        let ge1 = load(ng);
-        let enc1 = load(ne);
-        Ok(Self { session, part1, part2, ge1, enc1 })
+        Ok(Self {
+            session,
+            dir: dir.to_string_lossy().to_string(),
+            n1: n1.to_string(), n2: n2.to_string(), ng: ng.to_string(), ne: ne.to_string(),
+            part1: None, part2: None, ge1: None, enc1: None,
+            ge_cache: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// 懒加载拆图 session（静态函数：字段级借用，避免 &mut self 整体借用冲突）
+    fn ensure_loaded(dir: &str, slot: &mut Option<Session>, name: &str) -> Result<()> {
+        if slot.is_none() {
+            let p = std::path::Path::new(dir).join(name);
+            anyhow::ensure!(p.exists(), "{} 不存在（需先导出拆图）", p.display());
+            let b = ort_ok(Session::builder())?;
+            let mut b = ort_ok(b.with_execution_providers([CPU::default().build()]))?;
+            *slot = Some(ort_ok(b.commit_from_file(p.to_str().ok_or_else(|| anyhow::anyhow!("bad path"))?))?);
+        }
+        Ok(())
     }
 
     /// 变速后 y 的目标长度 int(2L/speed)+1（与 Python int(y_len/speed)+1 一致）
@@ -122,8 +151,10 @@ impl SoVitsDecoder {
     ) -> Result<Vec<f32>> {
         let l = codes.len();
         let out_len = self.speed_target_frames(l, speed);
-        let p1 = self.part1.as_mut().ok_or_else(|| anyhow::anyhow!("sovits_part1.onnx not loaded"))?;
-        let p2 = self.part2.as_mut().ok_or_else(|| anyhow::anyhow!("sovits_part2.onnx not loaded"))?;
+        Self::ensure_loaded(&self.dir, &mut self.part1, &self.n1)?;
+        let p1 = self.part1.as_mut().unwrap();
+        Self::ensure_loaded(&self.dir, &mut self.part2, &self.n2)?;
+        let p2 = self.part2.as_mut().unwrap();
         let n = text.len();
         let t = refer.len() / 1025;
         let codes_t = Tensor::from_array(Array::from_shape_vec((1usize, 1, l), codes.to_vec())?)?;
@@ -176,9 +207,12 @@ impl SoVitsDecoder {
         anyhow::ensure!(!refs.is_empty(), "empty refs");
         let l = codes.len();
         let target = if (speed - 1.0).abs() < 1e-6 { 0 } else { self.speed_target_frames(l, speed) };
-        let g1 = self.ge1.as_mut().ok_or_else(|| anyhow::anyhow!("sovits_ge1.onnx not loaded"))?;
-        let e1 = self.enc1.as_mut().ok_or_else(|| anyhow::anyhow!("sovits_enc1.onnx not loaded"))?;
-        let p2 = self.part2.as_mut().ok_or_else(|| anyhow::anyhow!("sovits_part2.onnx not loaded"))?;
+        Self::ensure_loaded(&self.dir, &mut self.ge1, &self.ng)?;
+        let g1 = self.ge1.as_mut().unwrap();
+        Self::ensure_loaded(&self.dir, &mut self.enc1, &self.ne)?;
+        let e1 = self.enc1.as_mut().unwrap();
+        Self::ensure_loaded(&self.dir, &mut self.part2, &self.n2)?;
+        let p2 = self.part2.as_mut().unwrap();
         // 每个参考跑 ge1（ge 维度按模型动态：v2=512 / v2P=1024）
         let mut ge_sum: Vec<f32> = Vec::new();
         let mut ge_any = false;
@@ -186,14 +220,28 @@ impl SoVitsDecoder {
             let t = refer.len() / 1025;
             anyhow::ensure!(refer.len() == 1025 * t, "refer len not multiple of 1025");
             anyhow::ensure!(sv.len() == 20480, "sv_emb len != 20480");
-            let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, t), refer.to_vec())?)?;
-            let mut feed_g: Vec<(String, SessionInputValue)> = vec![("refer".into(), refer_t.into())];
-            if g1.inputs().iter().any(|i| i.name() == "sv_emb") {
-                let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), sv.to_vec())?)?;
-                feed_g.push(("sv_emb".into(), sv_t.into()));
-            }
-            let out = ort_ok(g1.run(feed_g))?;
-            let (_sh, ge_i) = out[0].try_extract_tensor::<f32>()?;
+            // ge 缓存：同一参考重复出现时复用 ge1 结果
+            let key = ge_hash(refer, sv);
+            let ge_i: Option<Vec<f32>> = {
+                let c = self.ge_cache.lock().unwrap();
+                c.get(&key).cloned()
+            };
+            let ge_i = match ge_i {
+                Some(v) => v,
+                None => {
+                    let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, t), refer.to_vec())?)?;
+                    let mut feed_g: Vec<(String, SessionInputValue)> = vec![("refer".into(), refer_t.into())];
+                    if g1.inputs().iter().any(|i| i.name() == "sv_emb") {
+                        let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), sv.to_vec())?)?;
+                        feed_g.push(("sv_emb".into(), sv_t.into()));
+                    }
+                    let out = ort_ok(g1.run(feed_g))?;
+                    let (_sh, ge_raw) = out[0].try_extract_tensor::<f32>()?;
+                    let v = ge_raw.to_vec();
+                    self.ge_cache.lock().unwrap().insert(key, v.clone());
+                    v
+                }
+            };
             if ge_sum.is_empty() {
                 ge_sum = vec![0.0f32; ge_i.len()];
             }

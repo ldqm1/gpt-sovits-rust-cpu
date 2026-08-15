@@ -22,6 +22,7 @@ pub struct AppState {
     pub ar: Arc<Mutex<ArModel>>,
     pub sovits: Arc<Mutex<SoVitsDecoder>>,
     pub ref_cache: Arc<Mutex<HashMap<String, RefFeature>>>,
+    pub prompt_cache: Arc<Mutex<HashMap<String, (Vec<i64>, Vec<f32>)>>>, // prompt_text+lang+version -> (phones, bert flat)
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
 }
@@ -262,14 +263,28 @@ async fn synthesize_segment(
     refs: &[RefFeature],
     version: &str,
 ) -> Result<Vec<f32>> {
-    // 1) 文本特征
+    let t0 = std::time::Instant::now();
+    // 1) 文本特征（prompt 特征按 prompt_text+lang+version 缓存，避免每次请求重复算 BERT）
     let (prompt_phones, prompt_bert, text_phones, text_bert) = if req.prompt_text.is_empty() {
         let t = state.frontend.text(seg_text, &req.text_lang, version).await?;
         (Vec::new(), Vec::new(), t.phones_id.clone(), flat(&t.bert))
     } else {
-        let p = state.frontend.text(&req.prompt_text, &req.prompt_lang, version).await?;
+        let pkey = format!("{}|{}|{}", req.prompt_text, req.prompt_lang, version);
+        let cached = {
+            let pc = state.prompt_cache.lock().unwrap();
+            pc.get(&pkey).cloned()
+        };
+        let (pp, pb) = match cached {
+            Some(v) => v,
+            None => {
+                let p = state.frontend.text(&req.prompt_text, &req.prompt_lang, version).await?;
+                let v = (p.phones_id.clone(), flat(&p.bert));
+                state.prompt_cache.lock().unwrap().insert(pkey, v.clone());
+                v
+            }
+        };
         let t = state.frontend.text(seg_text, &req.text_lang, version).await?;
-        (p.phones_id.clone(), flat(&p.bert), t.phones_id.clone(), flat(&t.bert))
+        (pp, pb, t.phones_id.clone(), flat(&t.bert))
     };
     // 拼接文本
     let n_prompt_ph = prompt_phones.len();
@@ -286,6 +301,7 @@ async fn synthesize_segment(
             bert[r * n + n_prompt_ph + c] = text_bert[r * n_text_ph + c];
         }
     }
+    let t_text = t0.elapsed().as_millis();
     let mut phones: Vec<i64> = prompt_phones.clone();
     phones.extend_from_slice(&text_phones);
     let prompts = refs[0].prompt_semantic.clone();
@@ -299,6 +315,7 @@ async fn synthesize_segment(
                     Some(req.top_k.max(1) as usize), req.top_p, req.temperature,
                     req.repetition_penalty, 50 * 54, &mut rng)?
     };
+    let t_ar = t0.elapsed().as_millis();
     // 3) SoVITS
     let speed = req.speed_factor;
     let mut rng = rand::thread_rng();
@@ -337,6 +354,9 @@ async fn synthesize_segment(
             dec.decode_speed(&out.pred_semantic, &text_phones, &refer, &sv_emb, &noise, speed)?
         }
     };
+    let t_sovits = t0.elapsed().as_millis();
+    eprintln!("[PERF] seg={} tokens={} text={}ms ar={}ms sovits={}ms total={}ms",
+        seg_text.chars().count(), out.pred_semantic.len(), t_text, t_ar - t_text, t_sovits - t_ar, t_sovits);
     Ok(audio)
 }
 
@@ -360,12 +380,14 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
     if segments.is_empty() {
         anyhow::bail!("text split produced no segments");
     }
+    let t_start = std::time::Instant::now();
     // 逐段合成并拼接
     let mut audio: Vec<f32> = Vec::new();
     for seg in &segments {
         let a = synthesize_segment(state, req, seg, &refs, version).await?;
         audio.extend_from_slice(&a);
     }
+    let t_synth = t_start.elapsed().as_millis();
     // 后处理
     let maxx = audio.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
     let norm: Vec<f32> = if maxx > 1.0 { audio.iter().map(|&v| v / maxx).collect() } else { audio };
@@ -376,6 +398,10 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
         "ogg" => transcode_ffmpeg(&samples, 32000, &["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"])?,
         _ => pack_wav(&samples, 32000),
     };
+    let t_post = t_start.elapsed().as_millis() - t_synth;
+    let t_all = t_start.elapsed().as_millis();
+    eprintln!("[PERF] request: segments={} synth={}ms post={}ms total={}ms audio_samples={}",
+        segments.len(), t_synth, t_post, t_all, norm.len());
     Ok((bytes, media))
 }
 

@@ -5,7 +5,7 @@ use ndarray::Array;
 use ort::ep::CPU;
 use ort::session::{Session, SessionInputValue};
 use ort::session::Session as _Session;
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorRef};
 
 fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
     r.map_err(|_| anyhow::anyhow!("ort error"))
@@ -29,6 +29,8 @@ pub struct ArOutput {
 
 fn load_session(path: &str) -> Result<Session> {
     let builder = ort_ok(Session::builder())?;
+    // 实验：AR 逐步推理小矩阵，intra_op=1 减少线程调度开销
+    let builder = ort_ok(builder.with_config_entry("session.intra_op.num_threads", "1"))?;
     let mut builder = ort_ok(builder.with_execution_providers([CPU::default().build()]))?;
     ort_ok(builder.commit_from_file(path))
 }
@@ -144,14 +146,9 @@ impl ArModel {
             feed.push(("token".into(), token_t.into()));
             feed.push(("pos".into(), pos_t.into()));
             for i in 0..self.num_layers {
-                let kt = Tensor::from_array(Array::from_shape_vec(
-                    (1usize, cur_len, self.model_dim),
-                    k_data[i].clone(),
-                )?)?;
-                let vt = Tensor::from_array(Array::from_shape_vec(
-                    (1usize, cur_len, self.model_dim),
-                    v_data[i].clone(),
-                )?)?;
+                // 零拷贝借用 k/v cache（避免每步 clone 整层 KV）
+                let kt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &k_data[i][..]))?;
+                let vt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &v_data[i][..]))?;
                 feed.push((format!("in_k_{i}"), kt.into()));
                 feed.push((format!("in_v_{i}"), vt.into()));
             }

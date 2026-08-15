@@ -28,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
         ar,
         sovits,
         ref_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        prompt_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         model_dir: String::new(),
         version: version.clone(),
     };
