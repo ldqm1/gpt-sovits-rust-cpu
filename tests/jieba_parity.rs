@@ -4,10 +4,10 @@ use gpt_sovits_rs::jieba::Jieba;
 #[test]
 fn jieba_cut_parity() {
     let j = Jieba::load(
-        "../TEMP/jieba_export/dict.json",
-        "../TEMP/jieba_export",
+        "models/jieba_export/dict.json",
+        "models/jieba_export",
     ).unwrap();
-    let raw = std::fs::read_to_string("../TEMP/jieba_golden.json").unwrap();
+    let raw = std::fs::read_to_string("models/golden/jieba_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

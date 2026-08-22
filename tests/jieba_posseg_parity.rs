@@ -3,8 +3,8 @@ use gpt_sovits_rs::jieba::Jieba;
 
 #[test]
 fn jieba_posseg_parity() {
-    let j = Jieba::load("../TEMP/jieba_export/dict.json", "../TEMP/jieba_export").unwrap();
-    let raw = std::fs::read_to_string("../TEMP/posseg_golden.json").unwrap();
+    let j = Jieba::load("models/jieba_export/dict.json", "models/jieba_export").unwrap();
+    let raw = std::fs::read_to_string("models/golden/posseg_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

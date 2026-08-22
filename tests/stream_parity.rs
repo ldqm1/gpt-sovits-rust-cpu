@@ -4,7 +4,7 @@ use gpt_sovits_rs::sovits::SoVitsDecoder;
 
 fn snapshot_dir() -> String {
     std::env::var("SNAPSHOT_DIR")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/zh_case1/snapshots".to_string())
+        .unwrap_or_else(|_| "testcases/zh_case1/snapshots".to_string())
 }
 
 fn rel_bad(a: &[f32], b: &[f32], tol: f32) -> (f32, usize) {
@@ -41,7 +41,7 @@ fn stream_decode_parity() {
     let n_chunks = g["n_chunks"].as_i64()[0] as usize;
     println!("tokens={} chunks={}", tokens.len(), n_chunks);
 
-    let mut dec = SoVitsDecoder::new("../REFACTOR_ASSETS/onnx/sovits_decode.onnx").unwrap();
+    let mut dec = SoVitsDecoder::new("models/onnx/sovits_decode.onnx").unwrap();
     let mut prev: Vec<i64> = Vec::new();
     let mut gen = 0usize;
     let mut is_first = true;

@@ -100,7 +100,7 @@ impl G2PW {
         // pinyin_dict.json（TONE3 单字）
         let pd_path = match std::fs::read_to_string("TEMP/jieba_export/pinyin_dict.json") {
             Ok(c) => c,
-            Err(_) => std::fs::read_to_string("../TEMP/jieba_export/pinyin_dict.json")?,
+            Err(_) => std::fs::read_to_string("models/jieba_export/pinyin_dict.json")?,
         };
         let pdv: serde_json::Value = serde_json::from_str(&pd_path)?;
         let mut pinyin_dict = HashMap::new();
@@ -119,7 +119,7 @@ impl G2PW {
         // phrases_pinyin.json
         let phr_path = match std::fs::read_to_string("TEMP/jieba_export/phrases_pinyin.json") {
             Ok(c) => c,
-            Err(_) => std::fs::read_to_string("../TEMP/jieba_export/phrases_pinyin.json")?,
+            Err(_) => std::fs::read_to_string("models/jieba_export/phrases_pinyin.json")?,
         };
         let pv: serde_json::Value = serde_json::from_str(&phr_path)?;
         let mut phrases: HashMap<String, Vec<Vec<String>>> = HashMap::new();

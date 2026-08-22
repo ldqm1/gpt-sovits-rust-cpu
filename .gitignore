@@ -1,3 +1,26 @@
+# Rust 构建产物
 /target
+**/*.rs.bk
+
+# 日志与临时
 *.log
-.git-msgs
+.snapshots
+*.tmp
+
+# 大模型（>50MB）不入库 —— 运行时从 models/ 加载
+/models/onnx/*.onnx
+/models/onnx_v2/*.onnx
+/models/g2pw/g2pW.onnx
+
+# archive（调试垃圾，磁盘保留不入库）
+/archive/
+
+# 测试生成的结果 / 大调试文件
+/testcases/**/DEBUG_ar_sd.pt
+/testcases/**/DEBUG_ar*.pt
+/models/golden/*.wav
+
+# demo 音频 / 生成结果
+/models/golden/demo_audio/
+/models/golden/**/*.wav
+/testcases/**/*.wav

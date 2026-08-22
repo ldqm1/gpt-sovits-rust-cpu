@@ -5,14 +5,14 @@ use gpt_sovits_rs::text_proc::bert_feature_zh;
 
 #[test]
 fn bert_diff_loc() {
-    let ng = load_npz("../REFACTOR_ASSETS/testcases/zh_case1/snapshots/C1_phones.npz").unwrap();
+    let ng = load_npz("testcases/zh_case1/snapshots/C1_phones.npz").unwrap();
     let gold: Vec<f32> = ng["text_bert"].as_f32();
-    let tok = BertTokenizer::from_tokenizer_json("../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json").unwrap();
+    let tok = BertTokenizer::from_tokenizer_json("models/tokenizer/tokenizer.json").unwrap();
     let mut bs = {
         let b = ort::session::Session::builder().unwrap();
         let b = b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::All).unwrap();
         let mut b = b.with_execution_providers([ort::ep::CPU::default().build()]).unwrap();
-        b.commit_from_file("../REFACTOR_ASSETS/onnx/bert_zh.onnx").unwrap()
+        b.commit_from_file("models/onnx/bert_zh.onnx").unwrap()
     };
     let norm = "你好,我今年二十五岁,住在北京.今天气温二十度,我买了三个苹果花了五块钱.";
     let w2ph = vec![2usize,2,1,2,2,2,2,2,2,2,1,2,2,2,2,1,2,2,2,2,2,2,2,1,2,2,2,2,2,2,2,2,2,2,2,2,1];

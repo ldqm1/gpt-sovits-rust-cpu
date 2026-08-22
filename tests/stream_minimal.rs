@@ -4,7 +4,7 @@ use gpt_sovits_rs::sovits::SoVitsDecoder;
 
 #[test]
 fn stream_step_minimal() {
-    let dir = "../REFACTOR_ASSETS/testcases/zh_case1/snapshots";
+    let dir = "testcases/zh_case1/snapshots";
     let c1 = load_npz(&format!("{dir}/C1_phones.npz")).unwrap();
     let ref_ = load_npz(&format!("{dir}/REF_side.npz")).unwrap();
     let g = load_npz(&format!("{dir}/STREAM_golden.npz")).unwrap();
@@ -55,7 +55,7 @@ fn stream_step_minimal() {
     println!("g_latent0 tail={:?}", &g_latent0[g_latent0.len()-768..][..8]);
     println!("of vs g_latent0 tail equal: {}", of == g_latent0[g_latent0.len()-768..].to_vec());
     println!("noise[..4]={:?} prev_head={:?}", &noise[..4], &prev[..6]);
-    let mut dec = SoVitsDecoder::new("../REFACTOR_ASSETS/onnx/sovits_decode.onnx").unwrap();
+    let mut dec = SoVitsDecoder::new("models/onnx/sovits_decode.onnx").unwrap();
     let of_zero = vec![0.0f32; 768];
     let (audio_z, _lz) = dec.decode_stream_step(&prev, &text, &refer, &sv_emb, &noise, rl, &of_zero).unwrap();
     // of = ones 对比

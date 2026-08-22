@@ -4,11 +4,11 @@ use gpt_sovits_rs::g2pw::G2PW;
 #[test]
 fn g2pw_parity() {
     let mut g = G2PW::load(
-        "../GPT_SoVITS/text/G2PWModel",
-        "../GPT_SoVITS/text/G2PWModel",
-        "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json",
+        "models/g2pw",
+        "models/g2pw",
+        "models/tokenizer/tokenizer.json",
     ).unwrap();
-    let raw = std::fs::read_to_string("../TEMP/g2pw_golden.json").unwrap();
+    let raw = std::fs::read_to_string("models/golden/g2pw_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

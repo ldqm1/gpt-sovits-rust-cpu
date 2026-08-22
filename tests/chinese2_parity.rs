@@ -5,14 +5,14 @@ use gpt_sovits_rs::text_proc::{CorrectDict, chinese2_g2p_rust};
 
 #[test]
 fn chinese2_e2e_parity() {
-    let j = Jieba::load("../TEMP/jieba_export/dict.json", "../TEMP/jieba_export").unwrap();
+    let j = Jieba::load("models/jieba_export/dict.json", "models/jieba_export").unwrap();
     let mut g = G2PW::load(
-        "../GPT_SoVITS/text/G2PWModel",
-        "../GPT_SoVITS/text/G2PWModel",
-        "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json",
+        "models/g2pw",
+        "models/g2pw",
+        "models/tokenizer/tokenizer.json",
     ).unwrap();
-    let correct = CorrectDict::load("../TEMP/jieba_export/polyphonic_rep.json");
-    let raw = std::fs::read_to_string("../TEMP/chinese2_golden.json").unwrap();
+    let correct = CorrectDict::load("models/jieba_export/polyphonic_rep.json");
+    let raw = std::fs::read_to_string("models/golden/chinese2_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

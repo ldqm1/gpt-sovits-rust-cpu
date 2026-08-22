@@ -30,8 +30,8 @@ fn rel_bad(a: &[f32], b: &[f32], tol: f32) -> (f32, usize) {
 
 #[test]
 fn ref_onnx_parity() -> anyhow::Result<()> {
-    let dir = "../REFACTOR_ASSETS/onnx";
-    let g = load_npz("../REFACTOR_ASSETS/testcases/zh_case1/snapshots/REF_side.npz").unwrap();
+    let dir = "models/onnx";
+    let g = load_npz("testcases/zh_case1/snapshots/REF_side.npz").unwrap();
     // 1) hubert: wav16k_in [1,111744] -> features [1,768,348]
     let wav16k = g["wav16k_in"].as_f32();
     let mut s1 = load_session(&format!("{dir}/hubert.onnx")).unwrap();

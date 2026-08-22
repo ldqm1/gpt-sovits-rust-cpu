@@ -4,7 +4,7 @@ use gpt_sovits_rs::npz::load_npz;
 
 #[test]
 fn v2_ar_debug() {
-    let dir = "../REFACTOR_ASSETS/testcases/zh_case1/snapshots";
+    let dir = "testcases/zh_case1/snapshots";
     let c1 = load_npz(&format!("{dir}/C1_phones.npz")).unwrap();
     let c2 = load_npz(&format!("{dir}/C2_semantic.npz")).unwrap();
     let ref_ = load_npz(&format!("{dir}/REF_side.npz")).unwrap();
@@ -28,8 +28,8 @@ fn v2_ar_debug() {
     let p = prompts.len();
     let mask = ArModel::build_mask(n + m, p, 16);
     let mut ar = ArModel::new(
-        "../REFACTOR_ASSETS/onnx_v2/ar_prompt.onnx",
-        "../REFACTOR_ASSETS/onnx_v2/ar_step.onnx",
+        "models/onnx_v2/ar_prompt.onnx",
+        "models/onnx_v2/ar_step.onnx",
         512, 16, 1024,
     ).unwrap();
     let out = ar.generate(&phones, &bert, &prompts, &mask, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();

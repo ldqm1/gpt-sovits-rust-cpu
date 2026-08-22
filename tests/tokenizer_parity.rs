@@ -4,9 +4,9 @@ use gpt_sovits_rs::tokenizer::BertTokenizer;
 #[test]
 fn tokenizer_parity() {
     let tok = BertTokenizer::from_tokenizer_json(
-        "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json"
+        "models/tokenizer/tokenizer.json"
     ).unwrap();
-    let raw = std::fs::read_to_string("../TEMP/tokenizer_golden.json").unwrap();
+    let raw = std::fs::read_to_string("models/golden/tokenizer_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut all_ok = true;
     if let Some(obj) = v.as_object() {

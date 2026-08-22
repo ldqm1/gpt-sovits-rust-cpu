@@ -4,7 +4,7 @@ use gpt_sovits_rs::npz::load_npz;
 
 fn snapshot_dir() -> String {
     std::env::var("SNAPSHOT_DIR")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/zh_case1/snapshots".to_string())
+        .unwrap_or_else(|_| "testcases/zh_case1/snapshots".to_string())
 }
 
 fn rel_bad(a: &[f32], b: &[f32], tol: f32) -> (f32, usize) {

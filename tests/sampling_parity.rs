@@ -5,7 +5,7 @@ use gpt_sovits_rs::npz::load_npz;
 #[test]
 fn sampling_parity() {
     let path = std::env::var("SAMPLING_REF")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/sampling_ref.npz".to_string());
+        .unwrap_or_else(|_| "testcases/sampling_ref.npz".to_string());
     let d = load_npz(&path).unwrap();
     let logits: Vec<f32> = d["logits"].as_f32();
     let y_hist: Vec<i64> = d["y_hist"].as_i64();

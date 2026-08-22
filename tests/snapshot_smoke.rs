@@ -4,7 +4,7 @@ use std::path::Path;
 #[test]
 fn snapshot_files_exist() {
     let dir = std::env::var("SNAPSHOT_DIR")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/zh_case1/snapshots".to_string());
+        .unwrap_or_else(|_| "testcases/zh_case1/snapshots".to_string());
     let expected = ["C1_phones.npz", "C2_semantic.npz", "C3_audio.npz", "REF_side.npz", "SOVITS.npz"];
     let mut missing = Vec::new();
     for cp in expected {

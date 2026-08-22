@@ -18,7 +18,7 @@ fn rel_bad(a: &[f32], b: &[f32], tol: f32) -> (f32, usize) {
 
 fn snapshot_dir() -> String {
     std::env::var("SNAPSHOT_DIR")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/zh_case1/snapshots".to_string())
+        .unwrap_or_else(|_| "testcases/zh_case1/snapshots".to_string())
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn sovits_decode_parity() {
         .map(|((z, m), l)| (z - m) / (l.exp() * 0.5))
         .collect();
 
-    let mut dec = SoVitsDecoder::new("../REFACTOR_ASSETS/onnx/sovits_decode.onnx").unwrap();
+    let mut dec = SoVitsDecoder::new("models/onnx/sovits_decode.onnx").unwrap();
     let audio = dec.decode(&codes, &text, &refer, &sv_emb, &noise).unwrap();
 
     // 期望

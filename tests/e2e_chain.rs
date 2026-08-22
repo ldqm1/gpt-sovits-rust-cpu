@@ -6,7 +6,7 @@ use gpt_sovits_rs::sovits::SoVitsDecoder;
 #[test]
 fn e2e_ar_sovits_chain() {
     let dir = std::env::var("SNAPSHOT_DIR")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/zh_case1/snapshots".to_string());
+        .unwrap_or_else(|_| "testcases/zh_case1/snapshots".to_string());
     let c1 = load_npz(&format!("{dir}/C1_phones.npz")).unwrap();
     let ref_ = load_npz(&format!("{dir}/REF_side.npz")).unwrap();
     let sov = load_npz(&format!("{dir}/SOVITS.npz")).unwrap();
@@ -34,8 +34,8 @@ fn e2e_ar_sovits_chain() {
 
     // 1) AR（Rust）
     let mut ar = ArModel::new(
-        "../REFACTOR_ASSETS/onnx/ar_prompt.onnx",
-        "../REFACTOR_ASSETS/onnx/ar_step.onnx",
+        "models/onnx/ar_prompt.onnx",
+        "models/onnx/ar_step.onnx",
         512, 16, 1024,
     ).unwrap();
     let out = ar.generate(&phones, &bert, &prompts, &mask, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();
@@ -50,7 +50,7 @@ fn e2e_ar_sovits_chain() {
     let z_p: Vec<f32> = sov["z_p"].as_f32();
     let noise: Vec<f32> = z_p.iter().zip(m_p.iter()).zip(logs_p.iter())
         .map(|((z, mm), l)| (z - mm) / (l.exp() * 0.5)).collect();
-    let mut dec = SoVitsDecoder::new("../REFACTOR_ASSETS/onnx/sovits_decode.onnx").unwrap();
+    let mut dec = SoVitsDecoder::new("models/onnx/sovits_decode.onnx").unwrap();
     let audio = dec.decode(&out.pred_semantic, &text, &refer, &sv_emb, &noise).unwrap();
     println!("audio len: {}", audio.len());
 

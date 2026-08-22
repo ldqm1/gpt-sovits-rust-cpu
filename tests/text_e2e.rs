@@ -9,7 +9,7 @@ use std::collections::HashMap;
 #[test]
 fn text_e2e_parity() {
     // 载入 golden
-    let np = load_npz("../REFACTOR_ASSETS/testcases/zh_case1/snapshots/C1_phones.npz").unwrap();
+    let np = load_npz("testcases/zh_case1/snapshots/C1_phones.npz").unwrap();
     let gold_norm: Vec<i64> = np["text_norm"].as_i64();
     let gold_w2ph: Vec<i64> = np["text_word2ph"].as_i64();
     // gold_norm 是 unicode 码点
@@ -31,12 +31,12 @@ fn text_e2e_parity() {
         println!("NORM OK");
     }
     // 2) phones + word2ph
-    let j = Jieba::load("../TEMP/jieba_export/dict.json", "../TEMP/jieba_export").unwrap();
-    let correct = CorrectDict::load("../TEMP/jieba_export/polyphonic_rep.json");
+    let j = Jieba::load("models/jieba_export/dict.json", "models/jieba_export").unwrap();
+    let correct = CorrectDict::load("models/jieba_export/polyphonic_rep.json");
     let mut g = G2PW::load(
-        "../GPT_SoVITS/text/G2PWModel",
-        "../GPT_SoVITS/text/G2PWModel",
-        "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json",
+        "models/g2pw",
+        "models/g2pw",
+        "models/tokenizer/tokenizer.json",
     ).unwrap();
     let (phones, w2ph) = chinese2_g2p_rust(&norm_joined, &j, &mut g, &correct);
     println!("rust phones={:?}", phones);
@@ -51,7 +51,7 @@ fn text_e2e_parity() {
     } else { println!("W2PH OK"); }
 
     // BERT 特征对比
-    let bert_path = "../REFACTOR_ASSETS/onnx/bert_zh.onnx";
+    let bert_path = "models/onnx/bert_zh.onnx";
     let mut bs = {
         let b = ort::session::Session::builder().map_err(|e| anyhow::anyhow!("{:?}", e)).unwrap();
         let b = b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::All).map_err(|e| anyhow::anyhow!("{:?}", e)).unwrap();
@@ -59,10 +59,10 @@ fn text_e2e_parity() {
         b.commit_from_file(bert_path).map_err(|e| anyhow::anyhow!("{:?}", e)).unwrap()
     };
     let tok = gpt_sovits_rs::tokenizer::BertTokenizer::from_tokenizer_json(
-        "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json"
+        "models/tokenizer/tokenizer.json"
     ).unwrap();
     let phone_feat = gpt_sovits_rs::text_proc::bert_feature_zh(&norm_joined, &w2ph, &mut bs, &tok).unwrap();
-    let np2 = load_npz("../REFACTOR_ASSETS/testcases/zh_case1/snapshots/C1_phones.npz").unwrap();
+    let np2 = load_npz("testcases/zh_case1/snapshots/C1_phones.npz").unwrap();
     let gold_bert: Vec<f32> = np2["text_bert"].as_f32();
     println!("bert mine: {} gold: {}", phone_feat.len(), gold_bert.len());
     // 比较形状（gold bert [1024, 69]）
@@ -79,7 +79,7 @@ fn text_e2e_parity() {
         else { println!("BERT DIFF (over 1e-3)"); }
     }
     // phones -> symbols2 id 对比
-    let sid_raw = std::fs::read_to_string("../TEMP/jieba_export/symbols2_id.json").unwrap();
+    let sid_raw = std::fs::read_to_string("models/jieba_export/symbols2_id.json").unwrap();
     let sidv: serde_json::Value = serde_json::from_str(&sid_raw).unwrap();
     let mut sid: HashMap<String, i64> = HashMap::new();
     if let Some(o) = sidv.as_object() { for (k, v) in o { sid.insert(k.clone(), v.as_i64().unwrap_or(0)); } }
@@ -88,7 +88,7 @@ fn text_e2e_parity() {
         if let Some(&id) = sid.get(sym) { mine_ids.push(id); }
         else { println!("MISSING SYMBOL: {:?}", sym); mine_ids.push(-1); }
     }
-    let gold_ids: Vec<i64> = load_npz("../REFACTOR_ASSETS/testcases/zh_case1/snapshots/C1_phones.npz").unwrap()["text_phones_id"].as_i64();
+    let gold_ids: Vec<i64> = load_npz("testcases/zh_case1/snapshots/C1_phones.npz").unwrap()["text_phones_id"].as_i64();
     if mine_ids != gold_ids {
         println!("DIFF phones_id");
         println!("  mine={:?}", mine_ids);

@@ -12,9 +12,9 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
     let version = std::env::args().nth(1).unwrap_or_else(|| "v2ProPlus".to_string());
     let (ar_dir, sovits_file) = if version == "v2" {
-        ("../REFACTOR_ASSETS/onnx_v2", "../REFACTOR_ASSETS/onnx/sovits_decode_v2.onnx")
+        ("models/onnx_v2", "models/onnx/sovits_decode_v2.onnx")
     } else {
-        ("../REFACTOR_ASSETS/onnx", "../REFACTOR_ASSETS/onnx/sovits_decode.onnx")
+        ("models/onnx", "models/onnx/sovits_decode.onnx")
     };
     println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file}");
     let ar = Arc::new(Mutex::new(ArModel::new(
@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     // Rust 参考特征模型（hubert+extract_latent+eres2net ONNX；仅 v2ProPlus）
     let ref_model = if version == "v2ProPlus" {
         Some(Arc::new(Mutex::new(
-            gpt_sovits_rs::ref_feat::RefFeatureModel::new("../REFACTOR_ASSETS/onnx")?,
+            gpt_sovits_rs::ref_feat::RefFeatureModel::new("models/onnx")?,
         )))
     } else {
         None
@@ -34,10 +34,10 @@ async fn main() -> anyhow::Result<()> {
     // Rust 文本特征模型（BERT ONNX + jieba + G2PW）
     let text_model: Option<Arc<gpt_sovits_rs::text_model::TextModel>> = if version.contains("v2ProPlus") || version.contains("v2pro") {
         match gpt_sovits_rs::text_model::TextModel::load(
-            "../GPT_SoVITS/text/G2PWModel",
-            "../TEMP/jieba_export",
-            "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json",
-            "../REFACTOR_ASSETS/onnx/bert_zh.onnx",
+            "models/g2pw",
+            "models/jieba_export",
+            "models/tokenizer/tokenizer.json",
+            "models/onnx/bert_zh.onnx",
         ) {
             Ok(tm) => Some(Arc::new(tm)),
             Err(e) => { println!("text model load fail: {e}"); None }

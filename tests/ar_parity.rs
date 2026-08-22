@@ -19,7 +19,7 @@ fn rel_bad(a: &[f32], b: &[f32], tol: f32) -> (f32, usize) {
 #[test]
 fn ar_generate_parity() {
     let dir = std::env::var("SNAPSHOT_DIR")
-        .unwrap_or_else(|_| "../REFACTOR_ASSETS/testcases/zh_case1/snapshots".to_string());
+        .unwrap_or_else(|_| "testcases/zh_case1/snapshots".to_string());
     let c1 = load_npz(&format!("{dir}/C1_phones.npz")).unwrap();
     let c2 = load_npz(&format!("{dir}/C2_semantic.npz")).unwrap();
     let ref_ = load_npz(&format!("{dir}/REF_side.npz")).unwrap();
@@ -46,8 +46,8 @@ fn ar_generate_parity() {
     let mask = ArModel::build_mask(n + m, p, 16); // n+m = 全部音素（prompt+text）
 
     let mut ar = ArModel::new(
-        "../REFACTOR_ASSETS/onnx/ar_prompt.onnx",
-        "../REFACTOR_ASSETS/onnx/ar_step.onnx",
+        "models/onnx/ar_prompt.onnx",
+        "models/onnx/ar_step.onnx",
         512, 16, 1024,
     ).unwrap();
     let out = ar.generate(&phones, &bert, &prompts, &mask, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();

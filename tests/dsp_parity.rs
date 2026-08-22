@@ -16,7 +16,7 @@ fn rel_bad(a: &[f32], b: &[f32], tol: f32) -> (f32, usize) {
 
 #[test]
 fn resample_parity() {
-    let g = load_npz("../TEMP/dsp_golden.npz").unwrap();
+    let g = load_npz("models/golden/dsp_golden.npz").unwrap();
     let src = g["audio_src"].as_f32();
     // 48k -> 32k
     let r32_mine = resample_simple(&src, 48000, 32000);
@@ -32,7 +32,7 @@ fn resample_parity() {
 
 #[test]
 fn stft_parity() {
-    let g = load_npz("../TEMP/dsp_golden.npz").unwrap();
+    let g = load_npz("models/golden/dsp_golden.npz").unwrap();
     let src = g["audio_src"].as_f32();
     let gold = g["refer_spec"].as_f32();
     let (bins, frames) = (1025usize, 957usize);
@@ -48,11 +48,11 @@ fn stft_parity() {
 
 #[test]
 fn fbank_parity() {
-    let g = load_npz("../REFACTOR_ASSETS/testcases/zh_case1/snapshots/REF_side.npz").unwrap();
+    let g = load_npz("testcases/zh_case1/snapshots/REF_side.npz").unwrap();
     let w16 = g["wav16k_in"].as_f32();
     let fb_mine = gpt_sovits_rs::audio::kaldi_fbank(&w16, 80, 16000.0);
     // golden: TEMP/fbank_golden.npy
-    let raw = std::fs::read("../TEMP/fbank_golden.npy").unwrap();
+    let raw = std::fs::read("models/golden/fbank_golden.npy").unwrap();
     // 解析 .npy（简单：跳过 header，1.7 header）
     let mut header_len: usize = 0;
     // magic + version + header len (2 bytes little endian)
