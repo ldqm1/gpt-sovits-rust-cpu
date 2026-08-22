@@ -9,3 +9,13 @@ pub mod api;
 pub mod audio;
 
 pub mod ref_feat;
+
+pub mod tokenizer;
+pub mod text_norm;
+pub mod norm_re;
+pub mod jieba;
+pub mod g2pw;
+pub mod tone_sandhi;
+pub mod text_proc;
+pub mod opencpop_map;
+pub mod text_model;

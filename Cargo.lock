@@ -565,6 +565,7 @@ dependencies = [
  "ndarray",
  "ort",
  "rand",
+ "regex",
  "reqwest",
  "rustfft",
  "serde",

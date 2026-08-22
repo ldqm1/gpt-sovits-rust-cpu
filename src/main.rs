@@ -31,6 +31,19 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    // Rust 文本特征模型（BERT ONNX + jieba + G2PW）
+    let text_model: Option<Arc<gpt_sovits_rs::text_model::TextModel>> = if version.contains("v2ProPlus") || version.contains("v2pro") {
+        match gpt_sovits_rs::text_model::TextModel::load(
+            "../GPT_SoVITS/text/G2PWModel",
+            "../TEMP/jieba_export",
+            "../GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large/tokenizer.json",
+            "../REFACTOR_ASSETS/onnx/bert_zh.onnx",
+        ) {
+            Ok(tm) => Some(Arc::new(tm)),
+            Err(e) => { println!("text model load fail: {e}"); None }
+        }
+    } else { None };
+
     let state = AppState {
         frontend: FrontendClient::new("http://127.0.0.1:9881"),
         ar,
@@ -40,7 +53,11 @@ async fn main() -> anyhow::Result<()> {
         model_dir: String::new(),
         version: version.clone(),
         ref_model,
+        text_model,
     };
+    if !version.contains("v2ProPlus") && !version.contains("v2pro") {
+        println!("警告: 文本特征 Rust 化仅支持 v2ProPlus; {version} 使用 Python /text");
+    }
     let app = router(state);
     let addr = "127.0.0.1:9880";
     println!("gpt_sovits_rs listening on http://{addr} (version={version})");

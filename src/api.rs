@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use axum::{
     extract::{Query, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -27,6 +28,7 @@ pub struct AppState {
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
     pub ref_model: Option<Arc<Mutex<crate::ref_feat::RefFeatureModel>>>, // Rust 参考特征（None=用 Python）
+    pub text_model: Option<Arc<crate::text_model::TextModel>>, // Rust 文本特征（None=用 Python）
 }
 
 #[derive(Deserialize)]
@@ -474,28 +476,57 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
 }
 
 /// 文本特征：prompt（按缓存）+ 正文
-async fn get_text_features(
+async 
+fn get_text_features(
     state: &AppState,
     req: &TtsRequest,
     version: &str,
 ) -> Result<(Vec<i64>, Vec<f32>, Vec<i64>, Vec<f32>)> {
+    if let Some(tm) = &state.text_model {
+        // Rust /text 全链路（仅 zh / v2ProPlus）
+        let (pid, w2p, bert, _norm) = tm.extract(&req.text).map_err(|e| anyhow::anyhow!("rust text: {}", e))?;
+        let bflat = bert.clone();
+        if req.prompt_text.is_empty() {
+            return Ok((Vec::new(), Vec::new(), pid, bflat));
+        }
+        // prompt 也用 Rust
+        let (ppid, _pw2p, pbert, _pnorm) = tm.extract(&req.prompt_text).map_err(|e| anyhow::anyhow!("rust text: {}", e))?;
+        let _ = &pbert; return Ok((ppid, pbert, pid, bflat));
+    }
     if req.prompt_text.is_empty() {
-        let t = state.frontend.text(&req.text, &req.text_lang, version).await?;
-        return Ok((Vec::new(), Vec::new(), t.phones_id.clone(), flat(&t.bert)));
+        let (tpid, tbert) = text_feature_rust_first(state, &req.text, &req.text_lang, version).await?;
+        return Ok((Vec::new(), Vec::new(), tpid, tbert));
     }
     let pkey = format!("{}|{}|{}", req.prompt_text, req.prompt_lang, version);
     let cached = state.prompt_cache.lock().unwrap().get(&pkey).cloned();
     let (pp, pb) = match cached {
         Some(v) => v,
         None => {
-            let p = state.frontend.text(&req.prompt_text, &req.prompt_lang, version).await?;
-            let v = (p.phones_id.clone(), flat(&p.bert));
+            let (ppid, pbert) = text_feature_rust_first(state, &req.prompt_text, &req.prompt_lang, version).await?;
+            let v = (ppid, pbert);
             state.prompt_cache.lock().unwrap().insert(pkey, v.clone());
             v
         }
     };
-    let t = state.frontend.text(&req.text, &req.text_lang, version).await?;
-    Ok((pp, pb, t.phones_id.clone(), flat(&t.bert)))
+    let (tpid, tbert) = text_feature_rust_first(state, &req.text, &req.text_lang, version).await?;
+    Ok((pp, pb, tpid, tbert))
+}
+
+/// Rust 优先的文本特征（返回 phones_id / bert flat）；Rust 不可用时回退 Python
+async fn text_feature_rust_first(
+    state: &AppState,
+    text: &str,
+    lang: &str,
+    version: &str,
+) -> Result<(Vec<i64>, Vec<f32>)> {
+    if let Some(tm) = &state.text_model {
+        if lang.contains("zh") {
+            let (pid, _w2p, bert, _norm) = tm.extract(text).map_err(|e| anyhow::anyhow!("rust text: {}", e))?;
+            return Ok((pid, bert));
+        }
+    }
+    let t = state.frontend.text(text, lang, version).await?;
+    Ok((t.phones_id.clone(), flat(&t.bert)))
 }
 
 /// SOLA 拼接（复刻 TTS.py sola_algorithm：两段 f1,f2，overlap_len 重叠，search 320）
@@ -595,8 +626,8 @@ async fn synthesize_segment(
     let t0 = std::time::Instant::now();
     // 1) 文本特征（prompt 特征按 prompt_text+lang+version 缓存，避免每次请求重复算 BERT）
     let (prompt_phones, prompt_bert, text_phones, text_bert) = if req.prompt_text.is_empty() {
-        let t = state.frontend.text(seg_text, &req.text_lang, version).await?;
-        (Vec::new(), Vec::new(), t.phones_id.clone(), flat(&t.bert))
+        let (tpid, tbert) = text_feature_rust_first(state, seg_text, &req.text_lang, version).await?;
+        (Vec::new(), Vec::new(), tpid, tbert)
     } else {
         let pkey = format!("{}|{}|{}", req.prompt_text, req.prompt_lang, version);
         let cached = {
@@ -606,14 +637,14 @@ async fn synthesize_segment(
         let (pp, pb) = match cached {
             Some(v) => v,
             None => {
-                let p = state.frontend.text(&req.prompt_text, &req.prompt_lang, version).await?;
-                let v = (p.phones_id.clone(), flat(&p.bert));
+                let (ppid, pbert) = text_feature_rust_first(state, &req.prompt_text, &req.prompt_lang, version).await?;
+                let v = (ppid, pbert);
                 state.prompt_cache.lock().unwrap().insert(pkey, v.clone());
                 v
             }
         };
-        let t = state.frontend.text(seg_text, &req.text_lang, version).await?;
-        (pp, pb, t.phones_id.clone(), flat(&t.bert))
+        let (tpid, tbert) = text_feature_rust_first(state, seg_text, &req.text_lang, version).await?;
+        (pp, pb, tpid, tbert)
     };
     // 拼接文本
     let n_prompt_ph = prompt_phones.len();
@@ -849,5 +880,41 @@ pub fn router(state: AppState) -> Router {
         .route("/set_gpt_weights", get(set_gpt_weights))
         .route("/set_sovits_weights", get(set_sovits_weights))
         .route("/control", get(control))
+        .route("/text", get(text_get_handler).post(text_handler))
         .with_state(state)
+}
+
+
+#[derive(Deserialize)]
+pub struct TextReq {
+    pub text: String,
+    #[serde(default)] pub lang: String,
+    #[serde(default)] pub version: String,
+}
+
+#[derive(Serialize)]
+pub struct TextResp {
+    pub phones_id: Vec<i64>,
+    pub word2ph: Vec<i64>,
+    pub norm_text: String,
+    pub bert: Vec<f32>,
+}
+
+async fn text_handler(State(state): State<AppState>, Json(req): Json<TextReq>) -> Response {
+    match state.text_model {
+        Some(ref tm) => {
+            match tm.extract(&req.text) {
+                Ok((pid, w2p, bert, norm)) => {
+                    let resp = TextResp { phones_id: pid, word2ph: w2p, norm_text: norm, bert };
+                    Json(resp).into_response()
+                }
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rust text: {}", e)).into_response(),
+            }
+        }
+        None => (StatusCode::BAD_GATEWAY, "text_model not loaded".to_string()).into_response(),
+    }
+}
+
+async fn text_get_handler(State(state): State<AppState>, Query(req): Query<TextReq>) -> Response {
+    text_handler(State(state), Json(req)).await
 }

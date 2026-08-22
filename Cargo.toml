@@ -25,6 +25,7 @@ tokio-stream = "0.1"
 # 音频
 symphonia = { version = "0.5", features = ["wav", "mp3", "flac"] }
 rustfft = "6"
+regex = "1"
 
 # 数值/测试
 approx = "0.5"
