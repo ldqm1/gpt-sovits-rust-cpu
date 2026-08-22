@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::ar::ArModel;
 use crate::frontend::{FrontendClient, RefFeature};
 use crate::sovits::SoVitsDecoder;
+use crate::ref_feat::RefFeatureModel;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +26,7 @@ pub struct AppState {
     pub prompt_cache: Arc<Mutex<HashMap<String, (Vec<i64>, Vec<f32>)>>>, // prompt_text+lang+version -> (phones, bert flat)
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
+    pub ref_model: Option<Arc<Mutex<crate::ref_feat::RefFeatureModel>>>, // Rust 参考特征（None=用 Python）
 }
 
 #[derive(Deserialize)]
@@ -570,7 +572,14 @@ async fn get_ref_feature(state: &AppState, path: &str, version: &str) -> Result<
             return Ok(rf.clone());
         }
     } // guard 在此释放
-    let rf = state.frontend.ref_audio(path, version).await?;
+    let rf = if state.ref_model.is_some() && version == "v2ProPlus" {
+        // Rust 端参考特征（ONNX：hubert+latent+eres2net+STFT）
+        let mut m = state.ref_model.as_ref().unwrap().lock().unwrap();
+        let feat = m.extract(path).map_err(|e| anyhow::anyhow!("rust ref: {e}"))?;
+        feat
+    } else {
+        state.frontend.ref_audio(path, version).await?
+    };
     state.ref_cache.lock().unwrap().insert(key, rf.clone());
     Ok(rf)
 }

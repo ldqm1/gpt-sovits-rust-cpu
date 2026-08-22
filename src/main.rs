@@ -23,6 +23,14 @@ async fn main() -> anyhow::Result<()> {
         512, 16, 1024,
     )?));
     let sovits = Arc::new(Mutex::new(SoVitsDecoder::new(sovits_file)?));
+    // Rust 参考特征模型（hubert+extract_latent+eres2net ONNX；仅 v2ProPlus）
+    let ref_model = if version == "v2ProPlus" {
+        Some(Arc::new(Mutex::new(
+            gpt_sovits_rs::ref_feat::RefFeatureModel::new("../REFACTOR_ASSETS/onnx")?,
+        )))
+    } else {
+        None
+    };
     let state = AppState {
         frontend: FrontendClient::new("http://127.0.0.1:9881"),
         ar,
@@ -31,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
         prompt_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         model_dir: String::new(),
         version: version.clone(),
+        ref_model,
     };
     let app = router(state);
     let addr = "127.0.0.1:9880";

@@ -5,3 +5,7 @@ pub mod sovits;
 pub mod ar;
 pub mod frontend;
 pub mod api;
+
+pub mod audio;
+
+pub mod ref_feat;
