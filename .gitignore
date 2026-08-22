@@ -24,3 +24,17 @@
 /models/golden/demo_audio/
 /models/golden/**/*.wav
 /testcases/**/*.wav
+
+# 记忆文档（磁盘保留，git 排除）
+/docs/
+
+# 调试产物（git 排除）
+/testcases/**/DEBUG_*.npz
+/models/golden/thr_*.npy
+/models/golden/explicit_logits_*.npy
+/models/golden/snap_zh_v1/
+tests/bert_diag.rs
+tests/neural_mini.rs
+tests/proc_mini.rs
+tests/tone3_mini.rs
+tests/v2_ar_debug.rs
