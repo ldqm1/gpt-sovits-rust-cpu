@@ -175,6 +175,40 @@ impl SoVitsDecoder {
         let out = ort_ok(self.session.run(feed))?;
         let (_s, data) = out[0].try_extract_tensor::<f32>()?;
         std::hint::black_box(data.len());
+        // 预热流式拆图模型（sovits_stream_prompt/step 为懒加载；不预热则首块 decode 含模型加载，
+        // 实测首 chunk 3870ms vs 预热后 ~550ms）
+        Self::ensure_loaded(&self.dir, &mut self.stream_prompt, "sovits_stream_prompt.onnx")?;
+        Self::ensure_loaded(&self.dir, &mut self.stream_step, "sovits_stream_step.onnx")?;
+        if let Some(sp) = self.stream_prompt.as_mut() {
+            let codes_t = Tensor::from_array(Array::from_shape_vec((1usize, 1, 1), vec![0i64])?)?;
+            let text_t = Tensor::from_array(Array::from_shape_vec((1usize, 1), vec![0i64])?)?;
+            let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, 1), vec![0.0f32; 1025])?)?;
+            let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), vec![0.0f32; 20480])?)?;
+            let noise_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, 2), vec![0.0f32; 384])?)?;
+            let o = ort_ok(sp.run(ort::inputs![
+                "codes" => codes_t, "text" => text_t, "refer" => refer_t, "sv_emb" => sv_t, "noise" => noise_t,
+            ]))?;
+            let (_s0, a) = o[0].try_extract_tensor::<f32>()?;
+            let (_s1, lt) = o[1].try_extract_tensor::<f32>()?;
+            std::hint::black_box((a.len(), lt.len()));
+        }
+        if let Some(ss) = self.stream_step.as_mut() {
+            // 与真实流式调用一致：codes=chunk+overlap(26)、rl=(24+2)*2=52、noise 52 帧、of 4 帧
+            let codes_t = Tensor::from_array(Array::from_shape_vec((1usize, 1, 26), vec![0i64; 26])?)?;
+            let text_t = Tensor::from_array(Array::from_shape_vec((1usize, 1), vec![0i64])?)?;
+            let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, 1), vec![0.0f32; 1025])?)?;
+            let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), vec![0.0f32; 20480])?)?;
+            let noise_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, 52), vec![0.0f32; 192 * 52])?)?;
+            let rl_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![52i64])?)?;
+            let of_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, 4), vec![0.0f32; 192 * 4])?)?;
+            let o = ort_ok(ss.run(ort::inputs![
+                "codes" => codes_t, "text" => text_t, "refer" => refer_t, "sv_emb" => sv_t,
+                "noise" => noise_t, "result_length" => rl_t, "overlap_frames" => of_t,
+            ]))?;
+            let (_s0, a) = o[0].try_extract_tensor::<f32>()?;
+            let (_s1, lt) = o[1].try_extract_tensor::<f32>()?;
+            std::hint::black_box((a.len(), lt.len()));
+        }
         Ok(())
     }
 
