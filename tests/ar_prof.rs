@@ -19,11 +19,17 @@ fn load_session(path: &str) -> anyhow::Result<Session> {
     b.commit_from_file(path).map_err(|_| anyhow::anyhow!("commit"))
 }
 
-/// 带 profiling 的 step session（session 级 profiling，api-19 可用）
+/// 带 profiling 的 step session（session 级 profiling，api-19 可用；P3 需注册 FusedAttn）
 fn load_step_session_profiled(path: &str) -> anyhow::Result<Session> {
     let b = ort::session::Session::builder().map_err(|_| anyhow::anyhow!("builder"))?;
     let threads = std::env::var("AR_THREADS").unwrap_or("6".to_string());
     let b = b.with_config_entry("session.intra_op.num_threads", &threads).map_err(|_| anyhow::anyhow!("cfg"))?;
+    let b = if std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false) || path.contains("_p3") {
+        b.with_operators(
+            ort::operator::OperatorDomain::new("gpt_sovits.fused").unwrap()
+                .add(gpt_sovits_rs::fused_attn::FusedAttnOp).unwrap(),
+        ).map_err(|_| anyhow::anyhow!("op"))?
+    } else { b };
     let b = b.with_profiling("ar_prof").map_err(|_| anyhow::anyhow!("prof"))?;
     let mut b = b.with_execution_providers([ort::ep::CPU::default().build()]).map_err(|_| anyhow::anyhow!("ep"))?;
     b.commit_from_file(path).map_err(|_| anyhow::anyhow!("commit"))
@@ -48,20 +54,26 @@ fn ar_prof() -> anyhow::Result<()> {
     let l = phones.len() + p;
     let mask = gpt_sovits_rs::ar::ArModel::build_mask(phones.len(), p, 16);
 
-    let step_file = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
+    let step_file = if std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false) {
+        "models/onnx/ar_step_p3.onnx"
+    } else if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
         "models/onnx/ar_step_nkv.onnx"
     } else {
         "models/onnx/ar_step.onnx"
     };
     let mut prompt_s = load_session("models/onnx/ar_prompt.onnx")?;
     let mut step_s = load_step_session_profiled(step_file)?;
-    let num_layers = (step_s.inputs().len() - 2) / 2;
+    let p3 = std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false) || step_file.contains("_p3");
+    let num_layers = if p3 { (step_s.inputs().len() - 3) / 2 } else { (step_s.inputs().len() - 2) / 2 };
     let model_dim = 512usize;
-    let kv_layout = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
+    let kv_layout = if p3 {
+        gpt_sovits_rs::ar::KvLayout::HLDh
+    } else if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
         gpt_sovits_rs::ar::KvLayout::HdhL
     } else {
         gpt_sovits_rs::ar::KvLayout::Ldh
     };
+    let max_len = 2048usize;
     println!("num_layers={num_layers} l={l} p={p}");
 
     // prompt 阶段：初始 KV
@@ -75,7 +87,7 @@ fn ar_prof() -> anyhow::Result<()> {
     for i in 0..num_layers {
         let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
         let (_, vd) = outputs[1 + num_layers + i].try_extract_tensor::<f32>()?;
-        let (k, v) = gpt_sovits_rs::ar::ArModel::init_kv(16, model_dim, kv_layout, kd, vd);
+        let (k, v) = gpt_sovits_rs::ar::ArModel::init_kv(16, model_dim, kv_layout, kd, vd, max_len);
         k_data.push(k);
         v_data.push(v);
     }
@@ -103,11 +115,22 @@ fn ar_prof() -> anyhow::Result<()> {
         let mut feed: Vec<(String, SessionInputValue)> = Vec::with_capacity(2 + 2 * num_layers);
         feed.push(("token".into(), token_t.into()));
         feed.push(("pos".into(), pos_t.into()));
-        for i in 0..num_layers {
-            let kt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &k_data[i], cur_len, false)?;
-            let vt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &v_data[i], cur_len, true)?;
-            feed.push((kv_names[2 * i].clone(), kt.into()));
-            feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+        if kv_layout == gpt_sovits_rs::ar::KvLayout::HLDh {
+            for i in 0..num_layers {
+                let kt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &k_data[i], max_len, false)?;
+                let vt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &v_data[i], max_len, true)?;
+                feed.push((kv_names[2 * i].clone(), kt.into()));
+                feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+            }
+            let cl_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![cur_len as i64])?)?;
+            feed.push(("cur_len".into(), cl_t.into()));
+        } else {
+            for i in 0..num_layers {
+                let kt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &k_data[i], cur_len, false)?;
+                let vt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &v_data[i], cur_len, true)?;
+                feed.push((kv_names[2 * i].clone(), kt.into()));
+                feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+            }
         }
         let t2 = Instant::now();
         let step_outputs = step_s.run(feed)?;
@@ -115,9 +138,17 @@ fn ar_prof() -> anyhow::Result<()> {
         let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
         cur_logits = d.to_vec();
         for i in 0..num_layers {
-            let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
+            let (_, kd) = if kv_layout == gpt_sovits_rs::ar::KvLayout::HLDh {
+                step_outputs[2 + 2 * i].try_extract_tensor::<f32>()?
+            } else {
+                step_outputs[1 + i].try_extract_tensor::<f32>()?
+            };
             gpt_sovits_rs::ar::ArModel::append_kv(16, model_dim, kv_layout, &mut k_data[i], kd, cur_len, false);
-            let (_, vd) = step_outputs[1 + num_layers + i].try_extract_tensor::<f32>()?;
+            let (_, vd) = if kv_layout == gpt_sovits_rs::ar::KvLayout::HLDh {
+                step_outputs[3 + 2 * i].try_extract_tensor::<f32>()?
+            } else {
+                step_outputs[1 + num_layers + i].try_extract_tensor::<f32>()?
+            };
             gpt_sovits_rs::ar::ArModel::append_kv(16, model_dim, kv_layout, &mut v_data[i], vd, cur_len, true);
         }
         let t4 = Instant::now();
