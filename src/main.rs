@@ -16,9 +16,10 @@ use gpt_sovits_rs::sovits::SoVitsDecoder;
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // 解析 [version] 与 --models-dir <dir>
+    // 解析 [version] / --models-dir <dir> / --verbose <0|1|2|3>
     let mut version = "v2ProPlus".to_string();
     let mut models_dir = "models".to_string();
+    let mut verbose = 0u8;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -31,12 +32,25 @@ async fn main() -> anyhow::Result<()> {
             s if s.starts_with("--models-dir=") => {
                 models_dir = s.trim_start_matches("--models-dir=").trim_end_matches(['/', '\\']).to_string();
             }
+            "--verbose" | "-v" => {
+                i += 1;
+                if i < args.len() {
+                    verbose = args[i].parse().unwrap_or(0);
+                }
+            }
+            s if s.starts_with("--verbose=") => {
+                verbose = s.trim_start_matches("--verbose=").parse().unwrap_or(0);
+            }
             s if !s.starts_with("--") => {
                 version = s.to_string();
             }
             _ => {}
         }
         i += 1;
+    }
+    gpt_sovits_rs::debug_log::set_log_level(verbose.clamp(0, 3));
+    if verbose > 0 {
+        println!("debug log level: {verbose}");
     }
     let onnx_dir = format!("{models_dir}/onnx");
     let onnx_v2_dir = format!("{models_dir}/onnx_v2");

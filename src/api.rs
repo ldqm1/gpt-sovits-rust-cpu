@@ -169,6 +169,12 @@ fn transcode_ffmpeg(samples: &[i16], sr: u32, codec_args: &[&str]) -> anyhow::Re
 // ---------- /tts ----------
 #[axum::debug_handler]
 async fn tts_handler(State(state): State<AppState>, Json(req): Json<TtsRequest>) -> Response {
+    crate::logd!(1, "[REQ] /tts streaming={} media={} text_len={} seed={} top_k={} top_p={} temp={} rp={} speed={}",
+        req.streaming_mode, req.media_type, req.text.chars().count(), req.seed,
+        req.top_k, req.top_p, req.temperature, req.repetition_penalty, req.speed_factor);
+    crate::logd!(2, "[REQ] ref_audio_path={:?} prompt_text={:?} prompt_lang={:?} text_lang={:?} split={:?}",
+        req.ref_audio_path, req.prompt_text, req.prompt_lang, req.text_lang, req.text_split_method);
+    crate::logd!(2, "[REQ] text={:?}", req.text);
     if req.streaming_mode {
         run_tts_streaming_handler(&state, &req).await
     } else {
@@ -185,11 +191,13 @@ async fn tts_get_handler(State(state): State<AppState>, Query(req): Query<TtsReq
     }
 }
 
-/// 仅生成 44B WAV 头（data 长度未知，用于流式首包）
+/// 仅生成 44B WAV 头（流式首包；data 长度未知）。
+/// RIFF size 与 data size 均用 0xFFFFFFFF 占位 —— 规范允许"未知长度"，
+/// 播放器会读到流结束（修复：之前 dataSize=0 被部分播放器判为空文件/1KB）。
 pub fn pack_wav_header_only(sr: u32) -> Vec<u8> {
     let mut wav = Vec::with_capacity(44);
     wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&36u32.to_le_bytes());
+    wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     wav.extend_from_slice(b"WAVE");
     wav.extend_from_slice(b"fmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
@@ -200,7 +208,7 @@ pub fn pack_wav_header_only(sr: u32) -> Vec<u8> {
     wav.extend_from_slice(&2u16.to_le_bytes());
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&0u32.to_le_bytes());
+    wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     wav
 }
 
@@ -353,6 +361,7 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     });
     // 线程 B：SoVITS
     std::thread::spawn(move || {
+        let stream_start0 = std::time::Instant::now();
         let mut dec = sov_g;
         let dec = dec.get_mut();
         let mut prev: Vec<i64> = Vec::new();
@@ -416,7 +425,11 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
                 audio.clone()
             };
             let chunk_el = chunk_t0.elapsed().as_millis();
-            eprintln!("[STREAM] chunk={} tok={} final={} audio_s={} gen_ms={} out_s={}", chunk_cnt, chunk_len, is_final, audio.len(), chunk_el, audio_chunk_.len());
+            crate::logd!(2, "[STREAM] chunk={} tok={} final={} audio_s={} gen_ms={} out_s={}",
+                chunk_cnt, chunk_len, is_final, audio.len(), chunk_el, audio_chunk_.len());
+            crate::logd!(3, "[STREAM] chunk={} prev_codes={} rl={} first={} overlap={} 原始audio_s={} 拼接后={}",
+                chunk_cnt, prev.len(), if is_first { 0 } else { (chunk_len + OVERLAP) as i64 * 2 },
+                is_first, overlap_size, audio.len(), audio_chunk_.len());
             // 逐块归一化 + int16（TTS.py audio_postprocess：每块 max>1 才归一）
             let maxx = audio_chunk_.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let norm: Vec<f32> = if maxx > 1.0 {
@@ -435,6 +448,8 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
             last_audio = Some(audio);
             is_first = false;
         }
+        crate::logd!(1, "[PERF] stream done: chunks={} total_tokens={} 流式总耗时={:.0}ms",
+            chunk_cnt, prev.len(), stream_start0.elapsed().as_secs_f64() * 1000.0);
     });
 
     // 节奏化发送 v2：预缓冲 PREBUFFER_MS 后"生成多少发多少"（匹配生成速率，杜绝缓冲耗尽）
@@ -455,7 +470,7 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
             }
         }
         let mut done = buf.len() < prebuffer_bytes;
-        eprintln!("[PACE] prebuffer: {} bytes (target {}) done={}", buf.len(), prebuffer_bytes, done);
+        crate::logd!(2, "[PACE] prebuffer: {} bytes (target {}) done={}", buf.len(), prebuffer_bytes, done);
         // 阶段2：预缓冲完成，先发 header（如果 buf 开头是 header 44B）
         if !done {
             // 发 buffer 中已积攒的预缓冲音频（保证客户端开播即有 PREBUFFER 秒）
@@ -696,12 +711,16 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
     let media = if req.media_type.is_empty() { "wav".to_string() } else { req.media_type.clone() };
     // 参考音频（多参考：主参考 + aux 参考；Arc 缓存命中零拷贝）
     let mut refs: Vec<Arc<RefFeature>> = Vec::new();
+    let t_ref0 = std::time::Instant::now();
     refs.push(get_ref_feature(state, &req.ref_audio_path, &state.version).await?);
     for p in &req.aux_ref_audio_paths {
         if !p.is_empty() {
             refs.push(get_ref_feature(state, p, &state.version).await?);
         }
     }
+    crate::logd!(2, "[REF] {:?} prompt_semantic={} refer_spec_bins={} sv_emb={} 耗时={:.0}ms",
+        req.ref_audio_path, refs[0].prompt_semantic.len(), refs[0].refer_spec.len(),
+        refs[0].sv_emb.len(), t_ref0.elapsed().as_secs_f64() * 1000.0);
     // 文本切分（与 api_v2.py 一致：text_split_method 默认 cut5，非 cut0 时始终切分）
     let segments: Vec<String> = if req.text_split_method != "cut0" {
         split_text_cut5(&req.text)
@@ -711,14 +730,22 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
     if segments.is_empty() {
         anyhow::bail!("text split produced no segments");
     }
+    crate::logd!(1, "[SPLIT] {} -> {} 段: {:?}", req.text.chars().count(), segments.len(),
+        segments.iter().map(|s| s.chars().count()).collect::<Vec<_>>());
     let t_start = std::time::Instant::now();
     // 1) 逐段文本特征（async；Rust 提取在 spawn_blocking 中执行）
     let prompts = refs[0].prompt_semantic.clone();
     let mut feats: Vec<SegmentFeat> = Vec::with_capacity(segments.len());
     for seg in &segments {
-        feats.push(segment_feature(state, req, seg, &prompts, version).await?);
+        let t_seg = std::time::Instant::now();
+        let ft = segment_feature(state, req, seg, &prompts, version).await?;
+        crate::logd!(2, "[TEXT] seg {:?}: phones={} (prompt={}+text={}) bert={} 耗时={:.0}ms",
+            seg, ft.phones.len(), ft.phones.len() - ft.text_phones.len(), ft.text_phones.len(),
+            ft.bert.len() / 1024, t_seg.elapsed().as_secs_f64() * 1000.0);
+        feats.push(ft);
     }
     let t_text_all = t_start.elapsed().as_millis();
+    crate::logd!(1, "[TEXT] 全部分段文本特征完成: {}ms ({} 段)", t_text_all, segments.len());
     // 2) 双线程流水线：线程A 逐段 AR（池租借）→ 有界 channel；线程B 逐段 SoVITS（池租借）→ 拼接
     let seed = req.seed;
     let top_k = req.top_k.max(1) as usize;
@@ -741,15 +768,21 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
             } else {
                 Box::new(rand::thread_rng())
             };
+            let t_ar0 = std::time::Instant::now();
             let out = ar.get_mut().generate(
                 &ft.phones, &ft.bert, &ft.prompts, &ft.mask,
                 Some(top_k), top_p, temp, rp, 50 * 54, &mut rng,
             );
             match out {
                 Ok(o) => {
+                    crate::logd!(2, "[AR] seg[{idx}] tokens={} gen_len={} 耗时={:.0}ms ({:.1}ms/token)",
+                        o.tokens.len(), o.gen_len,
+                        t_ar0.elapsed().as_secs_f64() * 1000.0,
+                        t_ar0.elapsed().as_secs_f64() * 1000.0 / o.tokens.len().max(1) as f64);
                     if code_tx.send(Ok((o.pred_semantic, idx))).is_err() { break; }
                 }
                 Err(e) => {
+                    crate::logd!(0, "[AR] seg[{idx}] FAILED: {e}");
                     *err_a.lock().unwrap() = Some(format!("ar[{idx}]: {e}"));
                     let _ = code_tx.send(Err(format!("ar[{idx}]: {e}")));
                     break;
@@ -786,6 +819,7 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
                 let u2: f64 = rng.gen_range(0.0..1.0);
                 *v = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
             }
+            let t_sov0 = std::time::Instant::now();
             let seg_audio = if refs_b.len() > 1 {
                 let refs_data: Vec<(Vec<f32>, Vec<f32>)> = refs_b
                     .iter()
@@ -810,8 +844,12 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
                 }
             };
             match seg_audio {
-                Ok(a) => audio.extend_from_slice(&a),
-                Err(e) => { *err_b.lock().unwrap() = Some(format!("sovits[{idx}]: {e}")); break; }
+                Ok(a) => {
+                    crate::logd!(2, "[SoVITS] seg[{idx}] codes={} frames={} audio_samples={} 耗时={:.0}ms",
+                        codes.len(), frames, a.len(), t_sov0.elapsed().as_secs_f64() * 1000.0);
+                    audio.extend_from_slice(&a);
+                }
+                Err(e) => { crate::logd!(0, "[SoVITS] seg[{idx}] FAILED: {e}"); *err_b.lock().unwrap() = Some(format!("sovits[{idx}]: {e}")); break; }
             }
         }
         audio
@@ -842,8 +880,8 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
     };
     let t_post = t_start.elapsed().as_millis() - t_synth;
     let t_all = t_start.elapsed().as_millis();
-    eprintln!("[PERF] request: segments={} text_all={}ms synth={}ms post={}ms total={}ms audio_samples={}",
-        segments.len(), t_text_all, t_synth, t_post, t_all, norm.len());
+    crate::logd!(1, "[PERF] request: segments={} text_all={}ms synth={}ms post={}ms total={}ms audio_samples={} ({:.2}s@32k)",
+        segments.len(), t_text_all, t_synth, t_post, t_all, norm.len(), norm.len() as f64 / 32000.0);
     Ok((bytes, media))
 }
 

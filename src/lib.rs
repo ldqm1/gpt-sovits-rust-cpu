@@ -2,6 +2,7 @@
 pub mod npz;
 pub mod sovits;
 pub mod pool;
+pub mod debug_log;
 
 pub mod ar;
 pub mod frontend;
