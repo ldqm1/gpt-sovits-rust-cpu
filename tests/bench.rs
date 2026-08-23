@@ -188,5 +188,38 @@ fn bench_all() {
     });
     // AR / SoVITS 阶段与模块级同一函数，此处给出同一中位数引用即可（已在上面输出）
     println!("（E2E: AR / SoVITS 阶段耗时见上方 'AR generate（整段）' 与 'SoVITS decode（整段）' 的 median）");
+
+    println!("== 并发冒烟（模型池：2 路并发 AR 租借） ==");
+    {
+        use std::sync::Arc;
+        let mut pool_vec = Vec::with_capacity(2);
+        pool_vec.push(ArModel::new("models/onnx/ar_prompt.onnx", "models/onnx/ar_step.onnx", 512, 16, 1024).unwrap());
+        pool_vec.push(ArModel::new("models/onnx/ar_prompt.onnx", "models/onnx/ar_step.onnx", 512, 16, 1024).unwrap());
+        let pool = Arc::new(gpt_sovits_rs::pool::ModelPool::new(pool_vec));
+        let t0 = Instant::now();
+        let h1 = std::thread::spawn({
+            let pool = pool.clone();
+            let (ph, be, pr, ma) = (phones.clone(), bert.clone(), prompts.clone(), mask.clone());
+            move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let mut g = rt.block_on(pool.acquire());
+                let out = g.get_mut().generate(&ph, &be, &pr, &ma, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();
+                out.tokens.len()
+            }
+        });
+        let h2 = std::thread::spawn({
+            let pool = pool.clone();
+            let (ph, be, pr, ma) = (phones.clone(), bert.clone(), prompts.clone(), mask.clone());
+            move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let mut g = rt.block_on(pool.acquire());
+                let out = g.get_mut().generate(&ph, &be, &pr, &ma, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();
+                out.tokens.len()
+            }
+        });
+        let (t1, t2) = (h1.join().unwrap(), h2.join().unwrap());
+        let wall = t0.elapsed().as_secs_f64();
+        println!("并发2路 AR generate: wall={wall:.1}s tokens=({t1},{t2}) （串行基准 ≈ 2×~6.9s ≈ 13.8s）");
+    }
     println!("== BENCH DONE ==");
 }

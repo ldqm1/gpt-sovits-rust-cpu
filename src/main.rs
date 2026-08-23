@@ -1,28 +1,43 @@
 //! GPT-SoVITS v2/v2ProPlus 仅推理服务（Rust + ONNX Runtime）
 //! 用法: gpt_sovits_rs.exe [v2|v2ProPlus]
+//! 并发推理靠模型会话池（TTS_INSTANCES 控制实例数，默认 2，范围 1..=4）
 use std::sync::{Arc, Mutex};
 
 use gpt_sovits_rs::api::{router, AppState};
 use gpt_sovits_rs::ar::ArModel;
 use gpt_sovits_rs::frontend::FrontendClient;
+use gpt_sovits_rs::pool::ModelPool;
 use gpt_sovits_rs::sovits::SoVitsDecoder;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
     let version = std::env::args().nth(1).unwrap_or_else(|| "v2ProPlus".to_string());
+    let n_inst: usize = std::env::var("TTS_INSTANCES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+        .clamp(1, 4);
     let (ar_dir, sovits_file) = if version == "v2" {
         ("models/onnx_v2", "models/onnx/sovits_decode_v2.onnx")
     } else {
         ("models/onnx", "models/onnx/sovits_decode.onnx")
     };
-    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file}");
-    let ar = Arc::new(Mutex::new(ArModel::new(
-        &format!("{ar_dir}/ar_prompt.onnx"),
-        &format!("{ar_dir}/ar_step.onnx"),
-        512, 16, 1024,
-    )?));
-    let sovits = Arc::new(Mutex::new(SoVitsDecoder::new(sovits_file)?));
+    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst}");
+    let mut ars = Vec::with_capacity(n_inst);
+    for _ in 0..n_inst {
+        ars.push(ArModel::new(
+            &format!("{ar_dir}/ar_prompt.onnx"),
+            &format!("{ar_dir}/ar_step.onnx"),
+            512, 16, 1024,
+        )?);
+    }
+    let ar = Arc::new(ModelPool::new(ars));
+    let mut sovs = Vec::with_capacity(n_inst);
+    for _ in 0..n_inst {
+        sovs.push(SoVitsDecoder::new(sovits_file)?);
+    }
+    let sovits = Arc::new(ModelPool::new(sovs));
     // Rust 参考特征模型（hubert+extract_latent+eres2net ONNX；仅 v2ProPlus）
     let ref_model = if version == "v2ProPlus" {
         Some(Arc::new(Mutex::new(

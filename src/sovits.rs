@@ -5,6 +5,7 @@
 //! 到 int(2L/speed)+1，part2 完成 proj+flow+dec。
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::Arc;
 use ndarray::Array;
 use ort::ep::CPU;
 use ort::session::{Session, SessionInputValue};
@@ -26,7 +27,9 @@ pub struct SoVitsDecoder {
     enc1: Option<Session>,
     stream_prompt: Option<Session>,
     stream_step: Option<Session>,
-    ge_cache: std::sync::Mutex<HashMap<u64, Vec<f32>>>, // refer+sv 内容 hash -> ge（多参考重复参考时复用）
+    // refer+sv 内容 hash -> ge（多参考重复参考时复用）。
+    // 普通 HashMap：SoVitsDecoder 经 ModelPool 租借后 &mut 独占访问，无需内部锁。
+    ge_cache: HashMap<u64, Arc<Vec<f32>>>,
 }
 
 /// refer+sv_emb 内容的简单内容 hash（用于 ge 缓存 key）
@@ -88,7 +91,7 @@ impl SoVitsDecoder {
             n1: n1.to_string(), n2: n2.to_string(), ng: ng.to_string(), ne: ne.to_string(),
             part1: None, part2: None, ge1: None, enc1: None,
             stream_prompt: None, stream_step: None,
-            ge_cache: std::sync::Mutex::new(HashMap::new()),
+            ge_cache: HashMap::new(),
         })
     }
 
@@ -227,12 +230,9 @@ impl SoVitsDecoder {
             let t = refer.len() / 1025;
             anyhow::ensure!(refer.len() == 1025 * t, "refer len not multiple of 1025");
             anyhow::ensure!(sv.len() == 20480, "sv_emb len != 20480");
-            // ge 缓存：同一参考重复出现时复用 ge1 结果
+            // ge 缓存：同一参考重复出现时复用 ge1 结果（&mut 独占访问，普通 HashMap 单次 get）
             let key = ge_hash(refer, sv);
-            let ge_i: Option<Vec<f32>> = {
-                let c = self.ge_cache.lock().unwrap();
-                c.get(&key).cloned()
-            };
+            let ge_i: Option<Arc<Vec<f32>>> = self.ge_cache.get(&key).cloned();
             let ge_i = match ge_i {
                 Some(v) => v,
                 None => {
@@ -244,9 +244,9 @@ impl SoVitsDecoder {
                     }
                     let out = ort_ok(g1.run(feed_g))?;
                     let (_sh, ge_raw) = out[0].try_extract_tensor::<f32>()?;
-                    let v = ge_raw.to_vec();
-                    self.ge_cache.lock().unwrap().insert(key, v.clone());
-                    v
+                    let arc = Arc::new(ge_raw.to_vec());
+                    self.ge_cache.insert(key, arc.clone());
+                    arc
                 }
             };
             if ge_sum.is_empty() {

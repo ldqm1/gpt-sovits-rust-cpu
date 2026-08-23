@@ -1,6 +1,6 @@
 //! M6: HTTP API（api_v2.py 兼容，含 /control /set_* 端点）
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use axum::{
@@ -15,16 +15,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::ar::ArModel;
 use crate::frontend::{FrontendClient, RefFeature};
+use crate::pool::ModelPool;
 use crate::sovits::SoVitsDecoder;
 use crate::ref_feat::RefFeatureModel;
 
 #[derive(Clone)]
 pub struct AppState {
     pub frontend: FrontendClient,
-    pub ar: Arc<Mutex<ArModel>>,
-    pub sovits: Arc<Mutex<SoVitsDecoder>>,
-    pub ref_cache: Arc<Mutex<HashMap<String, RefFeature>>>,
-    pub prompt_cache: Arc<Mutex<HashMap<String, (Vec<i64>, Vec<f32>)>>>, // prompt_text+lang+version -> (phones, bert flat)
+    // 模型会话池：ort rc.13 Session::run 需要 &mut，并发推理靠池内多实例独占租借
+    pub ar: Arc<ModelPool<ArModel>>,
+    pub sovits: Arc<ModelPool<SoVitsDecoder>>,
+    pub ref_cache: Arc<Mutex<HashMap<String, Arc<RefFeature>>>>, // Arc 值：命中仅引用计数，免深拷贝
+    pub prompt_cache: Arc<Mutex<HashMap<String, Arc<(Vec<i64>, Vec<f32>)>>>>, // prompt_text+lang+version -> (phones, bert flat)
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
     pub ref_model: Option<Arc<Mutex<crate::ref_feat::RefFeatureModel>>>, // Rust 参考特征（None=用 Python）
@@ -122,6 +124,18 @@ pub fn pack_wav(samples: &[i16], sr: u32) -> Vec<u8> {
     wav
 }
 
+/// ffmpeg 可执行路径（探测一次并缓存；避免每请求 spawn `ffmpeg -version`）
+fn ffmpeg_bin() -> &'static str {
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if std::process::Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false) {
+            "ffmpeg".to_string()
+        } else {
+            "../runtime/ffmpeg.exe".to_string()
+        }
+    })
+}
+
 /// 调 ffmpeg 将 PCM s16le 转码（aac/ogg），等价 api_v2.pack_aac/pack_ogg
 fn transcode_ffmpeg(samples: &[i16], sr: u32, codec_args: &[&str]) -> anyhow::Result<Vec<u8>> {
     use std::io::Write;
@@ -130,11 +144,7 @@ fn transcode_ffmpeg(samples: &[i16], sr: u32, codec_args: &[&str]) -> anyhow::Re
     for s in samples {
         pcm.extend_from_slice(&s.to_le_bytes());
     }
-    let ffmpeg = if std::process::Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false) {
-        "ffmpeg".to_string()
-    } else {
-        "../runtime/ffmpeg.exe".to_string()
-    };
+    let ffmpeg = ffmpeg_bin();
     let mut child = Command::new(ffmpeg)
         .args(["-f", "s16le", "-ar", &sr.to_string(), "-ac", "1", "-i", "pipe:0", "-vn"])
         .args(codec_args)
@@ -302,13 +312,14 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     let req_top_p = req.top_p;
     let req_temperature = req.temperature;
     let req_rp = req.repetition_penalty;
-    let state2 = state.clone();
     let send_header = media == "wav";
     // 真流式流水线：线程A = AR 生成 tokens → 有界 channel；线程B = SoVITS 逐块解码 + SOLA + 发送
     // （AR 与 SoVITS 并行：SoVITS 不再阻塞 AR，吞吐由较慢一方决定；AR ~34ms/token < 播放预算 40ms/token，可实时）
+    // 在 async 侧从模型池租借实例（跨整条流的持有；池 N=2 → 至多 2 条并发流）
+    let ar_g = state.ar.acquire().await;
+    let sov_g = state.sovits.acquire().await;
     let (tok_tx, tok_rx) = std::sync::mpsc::sync_channel::<(Vec<i64>, bool)>(8);
     let tx_a = tx.clone();
-    let state_a = state2.clone();
     // 线程 B 用克隆副本（线程 A move 原始值）
     let phones_b = phones.clone();
     let refer_b = refer.clone();
@@ -326,11 +337,8 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         } else {
             Box::new(rand::thread_rng())
         };
-        let mut ar = match state_a.ar.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        let gen_res = ar.generate_streaming(
+        let mut ar = ar_g;
+        let gen_res = ar.get_mut().generate_streaming(
             &phones, &bert, &prompts, &mask,
             Some(req_top_k), req_top_p, req_temperature,
             req_rp, 50 * 54, CHUNK,
@@ -344,12 +352,9 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         let _ = gen_res;
     });
     // 线程 B：SoVITS
-    let state_b = state2;
     std::thread::spawn(move || {
-        let mut dec = match state_b.sovits.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+        let mut dec = sov_g;
+        let dec = dec.get_mut();
         let mut prev: Vec<i64> = Vec::new();
         let mut is_first = true;
         let mut last_latent: Option<Vec<f32>> = None;
@@ -479,37 +484,16 @@ fn get_text_features(
     req: &TtsRequest,
     version: &str,
 ) -> Result<(Vec<i64>, Vec<f32>, Vec<i64>, Vec<f32>)> {
-    if let Some(tm) = &state.text_model {
-        // Rust /text 全链路（仅 zh / v2ProPlus）
-        let (pid, w2p, bert, _norm) = tm.extract(&req.text).map_err(|e| anyhow::anyhow!("rust text: {}", e))?;
-        let bflat = bert.clone();
-        if req.prompt_text.is_empty() {
-            return Ok((Vec::new(), Vec::new(), pid, bflat));
-        }
-        // prompt 也用 Rust
-        let (ppid, _pw2p, pbert, _pnorm) = tm.extract(&req.prompt_text).map_err(|e| anyhow::anyhow!("rust text: {}", e))?;
-        let _ = &pbert; return Ok((ppid, pbert, pid, bflat));
-    }
-    if req.prompt_text.is_empty() {
-        let (tpid, tbert) = text_feature_rust_first(state, &req.text, &req.text_lang, version).await?;
-        return Ok((Vec::new(), Vec::new(), tpid, tbert));
-    }
-    let pkey = format!("{}|{}|{}", req.prompt_text, req.prompt_lang, version);
-    let cached = state.prompt_cache.lock().unwrap().get(&pkey).cloned();
-    let (pp, pb) = match cached {
-        Some(v) => v,
-        None => {
-            let (ppid, pbert) = text_feature_rust_first(state, &req.prompt_text, &req.prompt_lang, version).await?;
-            let v = (ppid, pbert);
-            state.prompt_cache.lock().unwrap().insert(pkey, v.clone());
-            v
-        }
+    let (ppb, tpid, tbert) = text_features_for(state, req, &req.text, version).await?;
+    let (pp, pb) = match ppb {
+        Some(a) => (a.0.clone(), a.1.clone()),
+        None => (Vec::new(), Vec::new()),
     };
-    let (tpid, tbert) = text_feature_rust_first(state, &req.text, &req.text_lang, version).await?;
     Ok((pp, pb, tpid, tbert))
 }
 
-/// Rust 优先的文本特征（返回 phones_id / bert flat）；Rust 不可用时回退 Python
+/// Rust 优先的文本特征（返回 phones_id / bert flat）；Rust 不可用时回退 Python。
+/// Rust 提取在 spawn_blocking 中执行，避免阻塞 tokio worker。
 async fn text_feature_rust_first(
     state: &AppState,
     text: &str,
@@ -518,7 +502,12 @@ async fn text_feature_rust_first(
 ) -> Result<(Vec<i64>, Vec<f32>)> {
     if let Some(tm) = &state.text_model {
         if lang.contains("zh") {
-            let (pid, _w2p, bert, _norm) = tm.extract(text).map_err(|e| anyhow::anyhow!("rust text: {}", e))?;
+            let tm = tm.clone();
+            let text = text.to_string();
+            let (pid, _w2p, bert, _norm) = tokio::task::spawn_blocking(move || tm.extract(&text))
+                .await
+                .map_err(|e| anyhow::anyhow!("text blocking join: {e}"))?
+                .map_err(|e| anyhow::anyhow!("rust text: {e}"))?;
             return Ok((pid, bert));
         }
     }
@@ -526,24 +515,60 @@ async fn text_feature_rust_first(
     Ok((t.phones_id.clone(), flat(&t.bert)))
 }
 
+/// 文本特征（prompt 走 Arc 缓存 + 双检，正文每次计算）。
+/// 返回 (prompt 缓存值(Arc, 命中零拷贝), 正文 phones_id, 正文 bert flat)。
+async fn text_features_for(
+    state: &AppState,
+    req: &TtsRequest,
+    seg_text: &str,
+    version: &str,
+) -> Result<(Option<Arc<(Vec<i64>, Vec<f32>)>>, Vec<i64>, Vec<f32>)> {
+    let (tpid, tbert) = text_feature_rust_first(state, seg_text, &req.text_lang, version).await?;
+    if req.prompt_text.is_empty() {
+        return Ok((None, tpid, tbert));
+    }
+    let pkey = format!("{}|{}|{}", req.prompt_text, req.prompt_lang, version);
+    let cached = {
+        let pc = state.prompt_cache.lock().unwrap();
+        pc.get(&pkey).cloned()
+    };
+    let ppb = match cached {
+        Some(v) => v,
+        None => {
+            let (ppid, pbert) = text_feature_rust_first(state, &req.prompt_text, &req.prompt_lang, version).await?;
+            let arc = Arc::new((ppid, pbert));
+            let mut pc = state.prompt_cache.lock().unwrap();
+            pc.entry(pkey).or_insert_with(|| arc.clone()).clone() // 双检插入
+        }
+    };
+    Ok((Some(ppb), tpid, tbert))
+}
+
 /// SOLA 拼接（复刻 TTS.py sola_algorithm：两段 f1,f2，overlap_len 重叠，search 320）
+/// 321 路独立位移计分用 rayon 并行；argmax 顺序扫描保持"首个最大位移"语义与串行一致。
 pub fn sola_algorithm(f1: &[f32], f2: &[f32], overlap_len: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     const SEARCH: usize = 320;
     let w1 = &f1[f1.len() - overlap_len..];
     let w2 = &f2[..overlap_len + SEARCH];
     // corr[i] = sum(w2[i..i+overlap_len] * w1)（用 f64 累加避免浮点噪声）
+    let scores: Vec<f64> = (0..=SEARCH)
+        .into_par_iter()
+        .map(|i| {
+            let mut c = 0.0f64;
+            let mut d = 0.0f64;
+            for j in 0..overlap_len {
+                let a = w2[i + j] as f64;
+                let b = w1[j] as f64;
+                c += a * b;
+                d += a * a;
+            }
+            c / (d + 1e-8).sqrt()
+        })
+        .collect();
     let mut best = 0usize;
     let mut best_score = f64::NEG_INFINITY;
-    for i in 0..=SEARCH {
-        let mut c = 0.0f64;
-        let mut d = 0.0f64;
-        for j in 0..overlap_len {
-            let a = w2[i + j] as f64;
-            let b = w1[j] as f64;
-            c += a * b;
-            d += a * a;
-        }
-        let score = c / (d + 1e-8).sqrt();
+    for (i, &score) in scores.iter().enumerate() {
         if score > best_score {
             best_score = score;
             best = i;
@@ -592,144 +617,84 @@ async fn run_tts_handler(state: &AppState, req: &TtsRequest) -> Response {
     }
 }
 
-async fn get_ref_feature(state: &AppState, path: &str, version: &str) -> Result<RefFeature> {
+async fn get_ref_feature(state: &AppState, path: &str, version: &str) -> Result<Arc<RefFeature>> {
     let key = format!("{version}:{path}");
+    // 双检：先查缓存（Arc 值，命中仅引用计数）
     {
         let cache = state.ref_cache.lock().unwrap();
         if let Some(rf) = cache.get(&key) {
             return Ok(rf.clone());
         }
-    } // guard 在此释放
+    }
     let rf = if state.ref_model.is_some() && version == "v2ProPlus" {
-        // Rust 端参考特征（ONNX：hubert+latent+eres2net+STFT）
-        let mut m = state.ref_model.as_ref().unwrap().lock().unwrap();
-        let feat = m.extract(path).map_err(|e| anyhow::anyhow!("rust ref: {e}"))?;
-        feat
+        // Rust 端参考特征（ONNX：hubert+latent+eres2net+STFT）——推理移出 tokio worker
+        let m = state.ref_model.as_ref().unwrap().clone();
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut m = m.lock().unwrap();
+            m.extract(&path).map_err(|e| anyhow::anyhow!("rust ref: {e}"))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ref blocking join: {e}"))??
     } else {
         state.frontend.ref_audio(path, version).await?
     };
-    state.ref_cache.lock().unwrap().insert(key, rf.clone());
-    Ok(rf)
+    let arc = Arc::new(rf);
+    {
+        let mut cache = state.ref_cache.lock().unwrap();
+        cache.entry(key).or_insert_with(|| arc.clone()); // 双检插入，避免重复计算
+    }
+    Ok(arc)
 }
 
-/// 合成单段文本：文本特征 -> AR -> SoVITS -> float 音频
-async fn synthesize_segment(
+/// 单段文本特征预处理（供流水线使用）：文本特征 -> 拼接 bert/phones/mask
+async fn segment_feature(
     state: &AppState,
     req: &TtsRequest,
     seg_text: &str,
-    refs: &[RefFeature],
+    prompts: &[i64],
     version: &str,
-) -> Result<Vec<f32>> {
-    let t0 = std::time::Instant::now();
-    // 1) 文本特征（prompt 特征按 prompt_text+lang+version 缓存，避免每次请求重复算 BERT）
-    let (prompt_phones, prompt_bert, text_phones, text_bert) = if req.prompt_text.is_empty() {
-        let (tpid, tbert) = text_feature_rust_first(state, seg_text, &req.text_lang, version).await?;
-        (Vec::new(), Vec::new(), tpid, tbert)
-    } else {
-        let pkey = format!("{}|{}|{}", req.prompt_text, req.prompt_lang, version);
-        let cached = {
-            let pc = state.prompt_cache.lock().unwrap();
-            pc.get(&pkey).cloned()
-        };
-        let (pp, pb) = match cached {
-            Some(v) => v,
-            None => {
-                let (ppid, pbert) = text_feature_rust_first(state, &req.prompt_text, &req.prompt_lang, version).await?;
-                let v = (ppid, pbert);
-                state.prompt_cache.lock().unwrap().insert(pkey, v.clone());
-                v
-            }
-        };
-        let (tpid, tbert) = text_feature_rust_first(state, seg_text, &req.text_lang, version).await?;
-        (pp, pb, tpid, tbert)
-    };
-    // 拼接文本
-    let n_prompt_ph = prompt_phones.len();
-    let n_text_ph = text_phones.len();
+) -> Result<SegmentFeat> {
+    let (ppb, tpid, tbert) = text_features_for(state, req, seg_text, version).await?;
+    let n_prompt_ph = ppb.as_ref().map(|a| a.0.len()).unwrap_or(0);
+    let n_text_ph = tpid.len();
     let n = n_prompt_ph + n_text_ph;
     let mut bert = vec![0.0f32; 1024 * n];
-    for c in 0..n_prompt_ph {
-        for r in 0..1024 {
-            bert[r * n + c] = prompt_bert[r * n_prompt_ph + c];
+    if let Some(a) = &ppb {
+        for c in 0..n_prompt_ph {
+            for r in 0..1024 {
+                bert[r * n + c] = a.1[r * n_prompt_ph + c];
+            }
         }
     }
     for c in 0..n_text_ph {
         for r in 0..1024 {
-            bert[r * n + n_prompt_ph + c] = text_bert[r * n_text_ph + c];
+            bert[r * n + n_prompt_ph + c] = tbert[r * n_text_ph + c];
         }
     }
-    let t_text = t0.elapsed().as_millis();
-    let mut phones: Vec<i64> = prompt_phones.clone();
-    phones.extend_from_slice(&text_phones);
-    let prompts = refs[0].prompt_semantic.clone();
+    let mut phones: Vec<i64> = ppb.as_ref().map(|a| a.0.clone()).unwrap_or_default();
+    phones.extend_from_slice(&tpid);
     let p = prompts.len();
     let mask = ArModel::build_mask(n, p, 16);
-    // 2) AR
-    let out = {
-        let mut rng: Box<dyn rand::RngCore> = if req.seed >= 0 {
-            Box::new(rand::rngs::StdRng::seed_from_u64(req.seed as u64))
-        } else {
-            Box::new(rand::thread_rng())
-        };
-        let mut ar = state.ar.lock().unwrap();
-        ar.generate(&phones, &bert, &prompts, &mask,
-                    Some(req.top_k.max(1) as usize), req.top_p, req.temperature,
-                    req.repetition_penalty, 50 * 54, &mut rng)?
-    };
-    let t_ar = t0.elapsed().as_millis();
-    // 3) SoVITS
-    let speed = req.speed_factor;
-    let mut rng: Box<dyn rand::RngCore> = if req.seed >= 0 {
-        Box::new(rand::rngs::StdRng::seed_from_u64((req.seed + 1) as u64))
-    } else {
-        Box::new(rand::thread_rng())
-    };
-    let mut dec = state.sovits.lock().unwrap();
-    let frames = if (speed - 1.0).abs() < 1e-6 {
-        2 * out.pred_semantic.len()
-    } else {
-        dec.speed_target_frames(out.pred_semantic.len(), speed)
-    };
-    let mut noise = vec![0.0f32; 192 * frames];
-    for v in noise.iter_mut() {
-        let u1: f64 = rng.gen_range(1e-12..1.0);
-        let u2: f64 = rng.gen_range(0.0..1.0);
-        *v = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
-    }
-    let audio = if refs.len() > 1 {
-        let refs_data: Vec<(Vec<f32>, Vec<f32>)> = refs
-            .iter()
-            .map(|rf| {
-                let r: Vec<f32> = rf.refer_spec.iter().flatten().copied().collect();
-                (r, rf.sv_emb.clone())
-            })
-            .collect();
-        let r_slices: Vec<(&[f32], &[f32])> = refs_data
-            .iter()
-            .map(|(a, b)| (a.as_slice(), b.as_slice()))
-            .collect();
-        dec.decode_multiref(&out.pred_semantic, &text_phones, &r_slices, &noise, speed)?
-    } else {
-        let rf = &refs[0];
-        let refer: Vec<f32> = rf.refer_spec.iter().flatten().copied().collect();
-        let sv_emb: Vec<f32> = rf.sv_emb.clone();
-        if (speed - 1.0).abs() < 1e-6 {
-            dec.decode(&out.pred_semantic, &text_phones, &refer, &sv_emb, &noise)?
-        } else {
-            dec.decode_speed(&out.pred_semantic, &text_phones, &refer, &sv_emb, &noise, speed)?
-        }
-    };
-    let t_sovits = t0.elapsed().as_millis();
-    eprintln!("[PERF] seg={} tokens={} text={}ms ar={}ms sovits={}ms total={}ms",
-        seg_text.chars().count(), out.pred_semantic.len(), t_text, t_ar - t_text, t_sovits - t_ar, t_sovits);
-    Ok(audio)
+    Ok(SegmentFeat { phones, text_phones: tpid, bert, prompts: prompts.to_vec(), mask })
 }
 
+#[derive(Clone)]
+struct SegmentFeat {
+    phones: Vec<i64>,
+    text_phones: Vec<i64>,
+    bert: Vec<f32>,
+    prompts: Vec<i64>,
+    mask: Vec<bool>,
+}
+
+/// 非流式 /tts：文本特征（async，Rust 提取在 spawn_blocking）→ 双线程流水线
+/// （AR 段 i+1 ∥ SoVITS 段 i，各自从模型池租借实例）→ 拼接 → 后处理（转码移出 worker）。
 async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)> {
     let version = state.version.as_str();
     let media = if req.media_type.is_empty() { "wav".to_string() } else { req.media_type.clone() };
-    // 参考音频（多参考：主参考 + aux 参考）
-    let mut refs: Vec<RefFeature> = Vec::new();
+    // 参考音频（多参考：主参考 + aux 参考；Arc 缓存命中零拷贝）
+    let mut refs: Vec<Arc<RefFeature>> = Vec::new();
     refs.push(get_ref_feature(state, &req.ref_audio_path, &state.version).await?);
     for p in &req.aux_ref_audio_paths {
         if !p.is_empty() {
@@ -746,11 +711,114 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
         anyhow::bail!("text split produced no segments");
     }
     let t_start = std::time::Instant::now();
-    // 逐段合成并拼接
-    let mut audio: Vec<f32> = Vec::new();
+    // 1) 逐段文本特征（async；Rust 提取在 spawn_blocking 中执行）
+    let prompts = refs[0].prompt_semantic.clone();
+    let mut feats: Vec<SegmentFeat> = Vec::with_capacity(segments.len());
     for seg in &segments {
-        let a = synthesize_segment(state, req, seg, &refs, version).await?;
-        audio.extend_from_slice(&a);
+        feats.push(segment_feature(state, req, seg, &prompts, version).await?);
+    }
+    let t_text_all = t_start.elapsed().as_millis();
+    // 2) 双线程流水线：线程A 逐段 AR（池租借）→ 有界 channel；线程B 逐段 SoVITS（池租借）→ 拼接
+    let seed = req.seed;
+    let top_k = req.top_k.max(1) as usize;
+    let top_p = req.top_p;
+    let temp = req.temperature;
+    let rp = req.repetition_penalty;
+    let speed = req.speed_factor;
+    let (code_tx, code_rx) = std::sync::mpsc::sync_channel::<std::result::Result<(Vec<i64>, usize), String>>(2);
+    // async 侧从模型池租借 AR/SoVITS 实例（整请求持有；池 N=2 → 至多 2 请求并发推理）
+    let ar_g = state.ar.acquire().await;
+    let sov_g = state.sovits.acquire().await;
+    let err_slot = Arc::new(Mutex::new(None::<String>));
+    let feats_a = feats.clone();
+    let err_a = err_slot.clone();
+    let ar_thread = std::thread::spawn(move || {
+        let mut ar = ar_g;
+        for (idx, ft) in feats_a.iter().enumerate() {
+            let mut rng: Box<dyn rand::RngCore> = if seed >= 0 {
+                Box::new(rand::rngs::StdRng::seed_from_u64(seed as u64))
+            } else {
+                Box::new(rand::thread_rng())
+            };
+            let out = ar.get_mut().generate(
+                &ft.phones, &ft.bert, &ft.prompts, &ft.mask,
+                Some(top_k), top_p, temp, rp, 50 * 54, &mut rng,
+            );
+            match out {
+                Ok(o) => {
+                    if code_tx.send(Ok((o.pred_semantic, idx))).is_err() { break; }
+                }
+                Err(e) => {
+                    *err_a.lock().unwrap() = Some(format!("ar[{idx}]: {e}"));
+                    let _ = code_tx.send(Err(format!("ar[{idx}]: {e}")));
+                    break;
+                }
+            }
+        }
+    });
+    let feats_b = feats;
+    let refs_b = refs;
+    let err_b = err_slot.clone();
+    let sov_thread = std::thread::spawn(move || {
+        let mut dec = sov_g;
+        let dec = dec.get_mut();
+        let mut audio: Vec<f32> = Vec::new();
+        while let Ok(msg) = code_rx.recv() {
+            let (codes, idx) = match msg {
+                Ok(v) => v,
+                Err(e) => { *err_b.lock().unwrap() = Some(e); break; }
+            };
+            let ft = &feats_b[idx];
+            let mut rng: Box<dyn rand::RngCore> = if seed >= 0 {
+                Box::new(rand::rngs::StdRng::seed_from_u64((seed + 1) as u64))
+            } else {
+                Box::new(rand::thread_rng())
+            };
+            let frames = if (speed - 1.0).abs() < 1e-6 {
+                2 * codes.len()
+            } else {
+                dec.speed_target_frames(codes.len(), speed)
+            };
+            let mut noise = vec![0.0f32; 192 * frames];
+            for v in noise.iter_mut() {
+                let u1: f64 = rng.gen_range(1e-12..1.0);
+                let u2: f64 = rng.gen_range(0.0..1.0);
+                *v = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
+            }
+            let seg_audio = if refs_b.len() > 1 {
+                let refs_data: Vec<(Vec<f32>, Vec<f32>)> = refs_b
+                    .iter()
+                    .map(|rf| {
+                        let r: Vec<f32> = rf.refer_spec.iter().flatten().copied().collect();
+                        (r, rf.sv_emb.clone())
+                    })
+                    .collect();
+                let r_slices: Vec<(&[f32], &[f32])> = refs_data
+                    .iter()
+                    .map(|(a, b)| (a.as_slice(), b.as_slice()))
+                    .collect();
+                dec.decode_multiref(&codes, &ft.text_phones, &r_slices, &noise, speed)
+            } else {
+                let rf = &refs_b[0];
+                let refer: Vec<f32> = rf.refer_spec.iter().flatten().copied().collect();
+                let sv_emb: Vec<f32> = rf.sv_emb.clone();
+                if (speed - 1.0).abs() < 1e-6 {
+                    dec.decode(&codes, &ft.text_phones, &refer, &sv_emb, &noise)
+                } else {
+                    dec.decode_speed(&codes, &ft.text_phones, &refer, &sv_emb, &noise, speed)
+                }
+            };
+            match seg_audio {
+                Ok(a) => audio.extend_from_slice(&a),
+                Err(e) => { *err_b.lock().unwrap() = Some(format!("sovits[{idx}]: {e}")); break; }
+            }
+        }
+        audio
+    });
+    let _ = ar_thread.join();
+    let audio = sov_thread.join().map_err(|_| anyhow::anyhow!("sovits thread panicked"))?;
+    if let Some(e) = err_slot.lock().unwrap().clone() {
+        anyhow::bail!("{e}");
     }
     let t_synth = t_start.elapsed().as_millis();
     // 后处理
@@ -759,14 +827,22 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
     let samples: Vec<i16> = norm.iter().map(|&v| (v * 32768.0) as i16).collect();
     let bytes = match media.as_str() {
         "raw" => samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
-        "aac" => transcode_ffmpeg(&samples, 32000, &["-c:a", "aac", "-b:a", "192k", "-f", "adts"])?,
-        "ogg" => transcode_ffmpeg(&samples, 32000, &["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"])?,
+        "aac" => {
+            let samples_c = samples;
+            tokio::task::spawn_blocking(move || transcode_ffmpeg(&samples_c, 32000, &["-c:a", "aac", "-b:a", "192k", "-f", "adts"]))
+                .await.map_err(|e| anyhow::anyhow!("transcode join: {e}"))??
+        }
+        "ogg" => {
+            let samples_c = samples;
+            tokio::task::spawn_blocking(move || transcode_ffmpeg(&samples_c, 32000, &["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]))
+                .await.map_err(|e| anyhow::anyhow!("transcode join: {e}"))??
+        }
         _ => pack_wav(&samples, 32000),
     };
     let t_post = t_start.elapsed().as_millis() - t_synth;
     let t_all = t_start.elapsed().as_millis();
-    eprintln!("[PERF] request: segments={} synth={}ms post={}ms total={}ms audio_samples={}",
-        segments.len(), t_synth, t_post, t_all, norm.len());
+    eprintln!("[PERF] request: segments={} text_all={}ms synth={}ms post={}ms total={}ms audio_samples={}",
+        segments.len(), t_text_all, t_synth, t_post, t_all, norm.len());
     Ok((bytes, media))
 }
 
@@ -798,17 +874,19 @@ async fn set_gpt_weights(State(state): State<AppState>, Query(q): Query<PathReq>
         Ok(dir) => {
             let prompt_path = format!("{dir}/ar_prompt.onnx");
             let step_path = format!("{dir}/ar_step.onnx");
-            match ArModel::new(&prompt_path, &step_path, 512, 16, 1024) {
-                Ok(m) => {
-                    *state.ar.lock().unwrap() = m;
-                    Json(OkResp { message: "success".into() }).into_response()
+            let mut v = Vec::with_capacity(state.ar.capacity());
+            for _ in 0..state.ar.capacity() {
+                match ArModel::new(&prompt_path, &step_path, 512, 16, 1024) {
+                    Ok(m) => v.push(m),
+                    Err(e) => return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"message": "change gpt weight failed", "Exception": e.to_string()})),
+                    )
+                        .into_response(),
                 }
-                Err(e) => (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"message": "change gpt weight failed", "Exception": e.to_string()})),
-                )
-                    .into_response(),
             }
+            state.ar.swap_all(v);
+            Json(OkResp { message: "success".into() }).into_response()
         }
         Err(e) => (
             axum::http::StatusCode::BAD_REQUEST,
@@ -829,17 +907,19 @@ async fn set_sovits_weights(State(state): State<AppState>, Query(q): Query<PathR
     match state.frontend.export_sovits(&q.weights_path).await {
         Ok(dir) => {
             let path = format!("{dir}/sovits_decode.onnx");
-            match SoVitsDecoder::new(&path) {
-                Ok(m) => {
-                    *state.sovits.lock().unwrap() = m;
-                    Json(OkResp { message: "success".into() }).into_response()
+            let mut v = Vec::with_capacity(state.sovits.capacity());
+            for _ in 0..state.sovits.capacity() {
+                match SoVitsDecoder::new(&path) {
+                    Ok(m) => v.push(m),
+                    Err(e) => return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"message": "change sovits weight failed", "Exception": e.to_string()})),
+                    )
+                        .into_response(),
                 }
-                Err(e) => (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"message": "change sovits weight failed", "Exception": e.to_string()})),
-                )
-                    .into_response(),
             }
+            state.sovits.swap_all(v);
+            Json(OkResp { message: "success".into() }).into_response()
         }
         Err(e) => (
             axum::http::StatusCode::BAD_REQUEST,
@@ -900,12 +980,15 @@ pub struct TextResp {
 async fn text_handler(State(state): State<AppState>, Json(req): Json<TextReq>) -> Response {
     match state.text_model {
         Some(ref tm) => {
-            match tm.extract(&req.text) {
-                Ok((pid, w2p, bert, norm)) => {
+            let tm = tm.clone();
+            let text = req.text.clone();
+            match tokio::task::spawn_blocking(move || tm.extract(&text)).await {
+                Ok(Ok((pid, w2p, bert, norm))) => {
                     let resp = TextResp { phones_id: pid, word2ph: w2p, norm_text: norm, bert };
                     Json(resp).into_response()
                 }
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rust text: {}", e)).into_response(),
+                Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rust text: {}", e)).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("text join: {e}")).into_response(),
             }
         }
         None => (StatusCode::BAD_GATEWAY, "text_model not loaded".to_string()).into_response(),

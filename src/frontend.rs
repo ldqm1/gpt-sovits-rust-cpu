@@ -21,14 +21,21 @@ pub struct RefFeature {
 #[derive(Clone)]
 pub struct FrontendClient {
     base: String,
+    client: reqwest::Client, // 复用连接池（每请求 new() 会重建连接）
 }
 
 impl FrontendClient {
     pub fn new(base: &str) -> Self {
-        Self { base: base.to_string() }
+        Self {
+            base: base.to_string(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .expect("failed to build reqwest client"),
+        }
     }
     pub async fn text(&self, text: &str, lang: &str, version: &str) -> Result<TextFeature> {
-        let resp = reqwest::Client::new()
+        let resp = self.client
             .post(format!("{}/text", self.base))
             .json(&serde_json::json!({"text": text, "lang": lang, "version": version}))
             .send().await?
@@ -37,7 +44,7 @@ impl FrontendClient {
         Ok(resp)
     }
     pub async fn export_ar(&self, weights_path: &str) -> Result<String> {
-        let resp = reqwest::Client::new()
+        let resp = self.client
             .post(format!("{}/export_ar", self.base))
             .json(&serde_json::json!({"weights_path": weights_path}))
             .send().await?
@@ -48,7 +55,7 @@ impl FrontendClient {
             .ok_or_else(|| anyhow::anyhow!("export_ar 失败: {resp}"))
     }
     pub async fn export_sovits(&self, weights_path: &str) -> Result<String> {
-        let resp = reqwest::Client::new()
+        let resp = self.client
             .post(format!("{}/export_sovits", self.base))
             .json(&serde_json::json!({"weights_path": weights_path}))
             .send().await?
@@ -59,7 +66,7 @@ impl FrontendClient {
             .ok_or_else(|| anyhow::anyhow!("export_sovits 失败: {resp}"))
     }
     pub async fn ref_audio(&self, path: &str, version: &str) -> Result<RefFeature> {
-        let resp = reqwest::Client::new()
+        let resp = self.client
             .post(format!("{}/ref", self.base))
             .json(&serde_json::json!({"audio_path": path, "version": version}))
             .send().await?

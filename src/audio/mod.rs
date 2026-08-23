@@ -5,6 +5,106 @@
 //! 模块级测试: tests/ref_feature_parity.rs（vs REF_side.npz）
 
 use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+// ---------- 内核级缓存（参数固定时只算一次；数值与逐次计算完全一致） ----------
+static SINC_KERNELS: OnceLock<Mutex<HashMap<(u32, u32), Arc<Vec<f64>>>>> = OnceLock::new();
+static HANN_WINDOWS: OnceLock<Mutex<HashMap<usize, Arc<Vec<f32>>>>> = OnceLock::new();
+static FBANK_TABLES: OnceLock<Mutex<HashMap<(u32, usize), Arc<FbankTables>>>> = OnceLock::new();
+
+/// 复刻 torchaudio Resample 的 sinc 低通重采样核（按 gcd 约化后的 (orig,newf) 缓存）
+fn sinc_kernel(orig: u32, newf: u32) -> Arc<Vec<f64>> {
+    let cache = SINC_KERNELS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(k) = cache.lock().unwrap().get(&(orig, newf)) {
+        return k.clone();
+    }
+    let lowpass_width = 6.0f64;
+    let rolloff = 0.99f64;
+    let base_freq = (orig as f64).min(newf as f64) * rolloff;
+    let width = (lowpass_width * orig as f64 / base_freq).ceil() as i64;
+    let klen = (width * 2 + orig as i64) as usize;
+    let nrows = newf as usize;
+    let mut kernels = vec![0.0f64; nrows * klen];
+    for j in 0..nrows {
+        let tj = -(j as f64) / newf as f64;
+        for k in 0..klen {
+            let idx_v = (-(width) + (k as i64)) as f64 / orig as f64;
+            let t = ((tj + idx_v) * base_freq).clamp(-lowpass_width, lowpass_width);
+            let window = (t * std::f64::consts::PI / lowpass_width / 2.0).cos().powi(2);
+            let tp = t * std::f64::consts::PI;
+            let sinc = if tp == 0.0 { 1.0 } else { tp.sin() / tp };
+            let scale = base_freq / orig as f64;
+            kernels[j * klen + k] = sinc * window * scale;
+        }
+    }
+    let arc = Arc::new(kernels);
+    cache.lock().unwrap().insert((orig, newf), arc.clone());
+    arc
+}
+
+/// hann 窗（与 torch.hann_window 一致，periodic len=win；按 win 缓存）
+fn hann_window(win: usize) -> Arc<Vec<f32>> {
+    let cache = HANN_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(w) = cache.lock().unwrap().get(&win) {
+        return w.clone();
+    }
+    let v: Vec<f32> = (0..win)
+        .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / win as f64).cos() as f32)
+        .collect();
+    let arc = Arc::new(v);
+    cache.lock().unwrap().insert(win, arc.clone());
+    arc
+}
+
+/// Kaldi fbank 的 povey 窗 + mel 三角滤波器组（按 (sample_freq, num_mel_bins) 缓存）
+struct FbankTables {
+    winv: Arc<Vec<f32>>,
+    mel_bins: Arc<Vec<f32>>,
+}
+
+fn fbank_tables(sample_freq: f32, num_mel_bins: usize, window_size: usize, padded_window_size: usize) -> Arc<FbankTables> {
+    let key = (sample_freq as u32, num_mel_bins);
+    let cache = FBANK_TABLES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(t) = cache.lock().unwrap().get(&key) {
+        return t.clone();
+    }
+    let low_freq = 20.0f32;
+    let high_freq = 0.0f32; // 0 => nyquist
+    let nyquist = 0.5 * sample_freq;
+    let hf = if high_freq <= 0.0 { high_freq + nyquist } else { high_freq };
+    // povey window = hann(periodic=False)^0.85
+    let winv: Vec<f32> = (0..window_size)
+        .map(|nn| {
+            let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * nn as f64 / (window_size as f64 - 1.0)).cos();
+            (h.powf(0.85)) as f32
+        })
+        .collect();
+    let num_fft_bins = padded_window_size / 2;
+    let fft_bin_width = sample_freq / padded_window_size as f32;
+    let mel_low = mel_scale(low_freq);
+    let mel_high = mel_scale(hf);
+    let mel_delta = (mel_high - mel_low) / (num_mel_bins as f32 + 1.0);
+    let mut mel_bins = vec![0.0f32; num_mel_bins * num_fft_bins];
+    for bi in 0..num_mel_bins {
+        let left_mel = mel_low + bi as f32 * mel_delta;
+        let center_mel = mel_low + (bi as f32 + 1.0) * mel_delta;
+        let right_mel = mel_low + (bi as f32 + 2.0) * mel_delta;
+        for fi in 0..num_fft_bins {
+            let mel = mel_scale(fft_bin_width * fi as f32);
+            let up = (mel - left_mel) / (center_mel - left_mel);
+            let down = (right_mel - mel) / (right_mel - center_mel);
+            let v = up.min(down).max(0.0);
+            mel_bins[bi * num_fft_bins + fi] = v;
+        }
+    }
+    let arc = Arc::new(FbankTables {
+        winv: Arc::new(winv),
+        mel_bins: Arc::new(mel_bins),
+    });
+    cache.lock().unwrap().insert(key, arc.clone());
+    arc
+}
 
 /// 用 symphonia 解码 wav/其他格式为 f32 单声道（任意采样率）
 /// 解析 16-bit PCM WAV（参考音频标准格式；48k stereo/mono 均可）
@@ -71,30 +171,16 @@ pub fn resample_simple(input: &[f32], orig_freq: u32, new_freq: u32) -> Vec<f32>
     if orig_freq == new_freq { return input.to_vec(); }
     let mut a = orig_freq; let mut b = new_freq;
     while b != 0 { let t = b; b = a % b; a = t; }
-    let gcdv = a as f64;
-    let orig = orig_freq as f64 / gcdv;
-    let newf = new_freq as f64 / gcdv;
-    let lowpass_width = 6.0f64;
-    let rolloff = 0.99f64;
-    let base_freq = orig.min(newf) * rolloff;
-    let width = (lowpass_width * orig / base_freq).ceil() as i64;
-    let klen = (width * 2 + orig as i64) as usize;
+    let gcdv = a;
+    let orig = orig_freq / gcdv;
+    let newf = new_freq / gcdv;
+    // sinc 核按约化 (orig,newf) 缓存，避免每次重建
+    let kernels = sinc_kernel(orig, newf);
     let nrows = newf as usize;
-    let mut kernels = vec![0.0f64; nrows * klen];
-    for j in 0..nrows {
-        let tj = -(j as f64) / newf;
-        for k in 0..klen {
-            let idx_v = (-(width) + (k as i64)) as f64 / orig;
-            let t = ((tj + idx_v) * base_freq).clamp(-lowpass_width, lowpass_width);
-            let window = (t * std::f64::consts::PI / lowpass_width / 2.0).cos().powi(2);
-            let tp = t * std::f64::consts::PI;
-            let sinc = if tp == 0.0 { 1.0 } else { tp.sin() / tp };
-            let scale = base_freq / orig;
-            kernels[j * klen + k] = sinc * window * scale;
-        }
-    }
-    let mut padded = vec![0.0f64; width as usize + input.len() + (width as usize) + orig as usize];
-    for (i, &v) in input.iter().enumerate() { padded[width as usize + i] = v as f64; }
+    let klen = kernels.len() / nrows;
+    let width = (klen - orig as usize) / 2;
+    let mut padded = vec![0.0f64; width + input.len() + width + orig as usize];
+    for (i, &v) in input.iter().enumerate() { padded[width + i] = v as f64; }
     let target = ((new_freq as f64 / orig_freq as f64) * input.len() as f64).ceil() as usize;
     let mut out = Vec::with_capacity(target);
     let mut o = 0usize;
@@ -122,10 +208,8 @@ pub fn stft_frames(
     center: bool,
 ) -> Vec<(f32, f32)> {
     use rustfft::{FftPlanner, num_complex::Complex};
-    // 1) hann window（与 torch.hann_window 一致，periodic len=win）
-    let win_v: Vec<f32> = (0..win)
-        .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / win as f64).cos() as f32)
-        .collect();
+    // 1) hann window（与 torch.hann_window 一致，periodic len=win；缓存复用）
+    let win_v = hann_window(win);
     // 2) reflect pad：左右各 (n_fft - hop)/2（torch reflect: 左= input[pad..=1]反向，右= input[L-2 ..=0]反向）
     let pad = (n_fft - hop) / 2;
     let mut y = Vec::with_capacity(input.len() + 2 * pad);
@@ -181,13 +265,9 @@ pub fn magnitude_spectrogram(input: &[f32], n_fft: usize, hop: usize, win: usize
 pub fn kaldi_fbank(waveform: &[f32], num_mel_bins: usize, sample_freq: f32) -> Vec<f32> {
     let frame_length_ms = 25.0f32;
     let frame_shift_ms = 10.0f32;
-    let low_freq = 20.0f32;
-    let high_freq = 0.0f32; // 0 => nyquist
     let window_size = (sample_freq * frame_length_ms / 1000.0) as usize; // 400
     let window_shift = (sample_freq * frame_shift_ms / 1000.0) as usize; // 160
     let padded_window_size = next_pow2(window_size); // 512
-    let nyquist = 0.5 * sample_freq;
-    let hf = if high_freq <= 0.0 { high_freq + nyquist } else { high_freq };
 
     // --- _get_strided (snip_edges=True) ---
     let n = waveform.len();
@@ -213,15 +293,10 @@ pub fn kaldi_fbank(waveform: &[f32], num_mel_bins: usize, sample_freq: f32) -> V
             strided[i * window_size + j] -= 0.97 * strided[i * window_size + j - 1];
         }
     }
-    // povey window = hann(periodic=False)^0.85
-    let winv: Vec<f32> = (0..window_size)
-        .map(|nn| {
-            let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * nn as f64 / (window_size as f64 - 1.0)).cos();
-            (h.powf(0.85)) as f32
-        })
-        .collect();
+    // povey window（缓存复用）——fbank 表含 povey 窗 + mel 三角滤波器组
+    let tables = fbank_tables(sample_freq, num_mel_bins, window_size, padded_window_size);
     for i in 0..m {
-        for j in 0..window_size { strided[i * window_size + j] *= winv[j]; }
+        for j in 0..window_size { strided[i * window_size + j] *= tables.winv[j]; }
     }
     // pad to padded_window_size
     let mut padded = vec![0.0f32; m * padded_window_size];
@@ -247,25 +322,9 @@ pub fn kaldi_fbank(waveform: &[f32], num_mel_bins: usize, sample_freq: f32) -> V
         }
     }
 
-    // --- mel banks ---
-    let fft_bin_width = sample_freq / padded_window_size as f32;
-    let mel_low = mel_scale(low_freq);
-    let mel_high = mel_scale(hf);
-    let mel_delta = (mel_high - mel_low) / (num_mel_bins as f32 + 1.0);
-    // bins[num_bins][num_fft_bins]
-    let mut mel_bins = vec![0.0f32; num_mel_bins * num_fft_bins];
-    for bi in 0..num_mel_bins {
-        let left_mel = mel_low + bi as f32 * mel_delta;
-        let center_mel = mel_low + (bi as f32 + 1.0) * mel_delta;
-        let right_mel = mel_low + (bi as f32 + 2.0) * mel_delta;
-        for fi in 0..num_fft_bins {
-            let mel = mel_scale(fft_bin_width * fi as f32);
-            let up = (mel - left_mel) / (center_mel - left_mel);
-            let down = (right_mel - mel) / (right_mel - center_mel);
-            let v = up.min(down).max(0.0);
-            mel_bins[bi * num_fft_bins + fi] = v;
-        }
-    }
+    // --- mel banks（缓存）---
+    let mel_bins = &tables.mel_bins;
+    // num_fft_bins 已在上方 rfft 段声明（= padded/2，与表一致）
 
     // --- mel energies: spectrum[m][nb+1] x bins.T  -> [m][num_mel_bins] ---
     let mut feature = vec![0.0f32; m * num_mel_bins];

@@ -1,6 +1,7 @@
 //! gpt_sovits_rs 库入口（供集成测试引用内部模块）
 pub mod npz;
 pub mod sovits;
+pub mod pool;
 
 pub mod ar;
 pub mod frontend;
