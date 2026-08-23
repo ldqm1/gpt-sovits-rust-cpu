@@ -345,6 +345,8 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         } else {
             Box::new(rand::thread_rng())
         };
+        // 最小长度保护：保证流式生成完整文本（否则 gumbel 提前 EOS -> 音频截断）
+        std::env::set_var("AR_MIN_LEN", (2 * n_text_ph).to_string());
         let mut ar = ar_g;
         let gen_res = ar.get_mut().generate_streaming(
             &phones, &bert, &prompts, &mask,
@@ -769,6 +771,8 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
                 Box::new(rand::thread_rng())
             };
             let t_ar0 = std::time::Instant::now();
+            // 最小长度保护：保证每段生成完整文本（gumbel 提前 EOS -> 缺字/截断）
+            std::env::set_var("AR_MIN_LEN", (2 * ft.text_phones.len()).to_string());
             let out = ar.get_mut().generate(
                 &ft.phones, &ft.bert, &ft.prompts, &ft.mask,
                 Some(top_k), top_p, temp, rp, 50 * 54, &mut rng,
