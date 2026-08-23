@@ -12,8 +12,10 @@
 ## 目录
 
 - [简介](#简介)
+- [项目结构](#项目结构)
 - [与上游 GPT-SoVITS 的关系](#与上游-gpt-sovits-的关系)
 - [特性](#特性)
+- [支持范围与局限性](#支持范围与局限性)
 - [编译](#编译)
 - [运行](#运行)
 - [模型准备](#模型准备)
@@ -28,6 +30,31 @@
 ## 简介
 
 本项目是 GPT-SoVITS 推理链路的 **Rust 重实现**：文本前端（归一化/音素化/BERT）、参考特征（HuBERT/声纹）、AR 自回归、SoVITS 解码、流式合成全部在 Rust 内完成，仅依赖 ONNX Runtime 做矩阵运算。纯 CPU 即可运行，无 GPU 依赖。
+
+## 项目结构
+
+```
+gpt-sovits-rs/
+├── src/                  # Rust 源码
+│   ├── main.rs           # 入口（参数解析 / 模型池 / 预热 / HTTP 服务）
+│   ├── api.rs            # HTTP API（/tts 普通 + 流式、/set_*、/control）
+│   ├── ar.rs             # AR 自回归（KV cache、采样、generate/generate_streaming）
+│   ├── sovits.rs         # SoVITS 解码（整段 / 变速 / 流式拆图 / 多参考）
+│   ├── fused_attn.rs     # P3 fused attention 自定义算子
+│   ├── ref_feat.rs       # 参考特征（HuBERT/声纹/STFT）
+│   ├── text_model.rs     # 文本特征（jieba/g2pw/BERT）
+│   ├── text_norm.rs / text_proc.rs / g2pw.rs / jieba.rs / tokenizer.rs  # 文本前端
+│   └── audio/            # 音频 DSP（重采样/STFT/fbank/wav）
+├── tests/                # 保留：纯文本前端对拍（与模型无关）
+├── testdata/             # 文本对拍 golden（json）
+├── scripts/              # 模型图编辑 / 打包 / 测试脚本
+├── docs/                 # 详细文档（见「文档索引」）
+├── archive/              # 归档：模型绑定测试与数据（git 排除）
+├── start_server.bat      # 一键启动（release 程序 + 工作区模型）
+├── Cargo.toml / LICENSE / README.md
+└── models/               # 模型（大文件 git 排除，自行放置）
+```
+
 
 ## 与上游 GPT-SoVITS 的关系
 
@@ -44,6 +71,28 @@
 - 🔄 **流式合成**：边生成边返回，首音频 ~1.7s
 - 🎛️ **三态模型开关**：`AR_MODEL_NKV=1` / `AR_MODEL_P3=1` 可切换模型变体（需对应 onnx）
 - 🧵 **并发池**：`TTS_INSTANCES` 控制模型实例数（1~4）
+
+## 支持范围与局限性
+
+### ✅ 完整支持：**GPT-SoVITS v2ProPlus（中文）**
+本项目**完整本地化推理仅针对 v2ProPlus 版本的中文模型**（作者只训练/验证了该版本模型），即：
+- 文本特征（归一化/音素化/BERT）、参考特征（HuBERT/声纹）、AR、SoVITS、流式全部在 Rust 内完成
+- **无需任何 Python 服务**，仅依赖 ONNX Runtime
+
+### ⚠️ 局限性与未支持项
+
+| 项目 | 状态 | 说明 |
+|---|---|---|
+| **v2ProPlus 英文/日文等** | ❌ 本地不可用 | 文本本地化仅中文（`lang.contains("zh")`），其他语言回退 Python 前端（:9881） |
+| **GPT-SoVITS v2（非 Pro）** | ⚠️ 部分支持 | AR/SoVITS 有模型，但**参考/文本特征仍需 Python 前端**（ref_model 仅 v2ProPlus 本地化） |
+| **v3 / v4 模型** | ❌ 不支持 | 模型结构不同，未适配 |
+| **GPU 推理** | ❌ 不支持 | 本项目为纯 CPU 设计 |
+| **多说话人/多参考** | ⚠️ 有限 | 支持多参考音频拼接（`aux_ref_audio_paths`），但以单参考为验证主路径 |
+| **参考音频格式** | 限定 | 48k/32k 单声道 wav，3~10 秒 |
+| **流式实时性** | ⚠️ 需缓冲 | 生成速率略慢于播放（块间隔 ~1.2s vs 播放预算 0.96s），需 `PREBUFFER_MS≥1000` 保证流畅 |
+| **平台** | 限定 | 分发包为 Windows x64；其他平台需自行编译 + 系统 onnxruntime |
+
+> **重要**：`prompt_text`（参考音频对应的文本）必须提供且与音频内容一致，否则音质明显下降甚至缺字。模型必须转为 ONNX 格式（见「模型准备」），本仓库**不包含任何模型权重**。
 
 ## 编译
 
@@ -178,16 +227,33 @@ gpt_sovits_rs.exe v2ProPlus --models-dir models --verbose 2
 
 ## 性能
 
-同文本 CPU 实测（16 逻辑核）：
+### 与 Python CPU 模式对比
 
-| 实现 | 端到端 |
-|---|---|
-| Python（api.py CPU） | ~11.4s |
-| **Rust（P3 + 流水线）** | **~6.2s（1.85×）** |
+同文本（*"你好，我今年25岁，住在北京。今天气温20摄氏度，我买了3个苹果花了5块钱。"*）、同机器（16 逻辑核）、CPU 推理、3 次取平均：
 
-- AR 生成：32.8 → 20.3 ms/token（-38%，P0→P4 优化）
-- 流式首音频：~1.7s（PREBUFFER_MS=1000 时）
-- 内存：单实例 ~4GB（全部模型常驻）
+| 实现 | 端到端耗时 | 加速比 |
+|---|---|---|
+| Python（`api.py` CPU，torch） | ~11.4s | 1.0× |
+| **Rust（P3 优化 + 双线程流水线）** | **~6.2s** | **~1.85×** |
+
+> 测试方法：两实现均用 HTTP 请求到完整 wav 的墙钟计时（同文本、同参考音频）。
+> 注：Python 端为单请求串行；Rust 含 AR∥SoVITS 双线程流水线并行。
+
+### 优化路线（AR 自回归，同模型）
+
+| 阶段 | 关键改动 | AR 整段 | ms/token | vs 基线 |
+|---|---|---|---|---|
+| 基线 | 原始 3D KV | ~6092ms | 32.8 | — |
+| P0/P1 | KV 原生布局（`ar_step_nkv.onnx`） | ~5918 | 31.8 | -3% |
+| P3 | fused attention + 固定 KV（`ar_step_p3.onnx`） | ~4823 | 25.9 | -21% |
+| P4 | FusedAttn rayon + 线程限流 | ~3780 | 20.3 | **-38%** |
+| P5 | 启动预热 + 流水线线程平衡 | E2E 13.8→8.9s | — | -35% |
+
+### 其他指标
+
+- 流式首音频：~1.7s（`PREBUFFER_MS=1000` 时）
+- 内存：单实例 ~4GB（全部模型常驻；`TTS_INSTANCES` 按倍数增加）
+- 详细调优方法与线程矩阵见 [`docs/PERFORMANCE_TUNING.md`](docs/PERFORMANCE_TUNING.md)
 
 ## 许可
 
