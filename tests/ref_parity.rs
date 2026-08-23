@@ -34,8 +34,9 @@ fn ref_onnx_parity() -> anyhow::Result<()> {
     let g = load_npz("testcases/zh_case1/snapshots/REF_side.npz").unwrap();
     // 1) hubert: wav16k_in [1,111744] -> features [1,768,348]
     let wav16k = g["wav16k_in"].as_f32();
+    let wav16k_len = wav16k.len();
     let mut s1 = load_session(&format!("{dir}/hubert.onnx")).unwrap();
-    let w_t = Tensor::from_array(Array::from_shape_vec((1usize, wav16k.len()), wav16k.clone())?).unwrap();
+    let w_t = Tensor::from_array(Array::from_shape_vec((1usize, wav16k_len), wav16k)?).unwrap();
     let out1 = s1.run(ort::inputs!["wav16k" => w_t]).map_err(|_| anyhow::anyhow!("hubert run"))?;
     let (_a, huberts) = out1[0].try_extract_tensor::<f32>().map_err(|_| anyhow::anyhow!("extract"))?;
     let mine_h: Vec<f32> = huberts.iter().copied().collect();

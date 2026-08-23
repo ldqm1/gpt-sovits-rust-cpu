@@ -313,9 +313,6 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     let phones_b = phones.clone();
     let refer_b = refer.clone();
     let sv_emb_b = sv_emb.clone();
-    let bert_b = bert.clone();
-    let prompts_b = prompts.clone();
-    let mask_b = mask.clone();
     // 线程 A：AR
     std::thread::spawn(move || {
         if send_header {

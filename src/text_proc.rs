@@ -178,8 +178,14 @@ pub struct ZhText {
 }
 
 /// 组装 phones（复刻 _g2p 后段：c+v -> pinyin -> symbol）
+fn p2s_map() -> &'static std::collections::HashMap<&'static str, &'static str> {
+    use std::sync::OnceLock;
+    static P2S: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
+    P2S.get_or_init(|| crate::opencpop_map::OPENCPOP.iter().copied().collect())
+}
+
 fn assemble_phones(seg: &str, seg_cut: &[(String, String)], pinyins: &[String], correct: &CorrectDict) -> (Vec<String>, Vec<usize>) {
-    let p2s: std::collections::HashMap<String, String> = crate::opencpop_map::OPENCPOP.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let p2s: &std::collections::HashMap<&'static str, &'static str> = p2s_map();
     let mut phones_list: Vec<String> = Vec::new();
     let mut word2ph: Vec<usize> = Vec::new();
     let mut pre_word_length = 0usize;
@@ -204,12 +210,11 @@ fn assemble_phones(seg: &str, seg_cut: &[(String, String)], pinyins: &[String], 
         }
         pre_word_length = now;
         // tone_sandhi（一/不/轻声/三声）
-        let mut final_mut = sub_finals.clone();
-        let ts = ToneSandhi::new();
-        if word.contains("个") { eprintln!("MT before: word={} pos={} finals={:?}", word, pos, final_mut); }
-        ts.modified_tone(word, pos, &mut final_mut);
-        if word.contains("个") { eprintln!("MT after:  word={} finals={:?}", word, final_mut); }
-        sub_finals = final_mut;
+        static TS: std::sync::OnceLock<ToneSandhi> = std::sync::OnceLock::new();
+        let ts = TS.get_or_init(ToneSandhi::new);
+        if word.contains("个") { eprintln!("MT before: word={} pos={} finals={:?}", word, pos, sub_finals); }
+        ts.modified_tone(word, pos, &mut sub_finals);
+        if word.contains("个") { eprintln!("MT after:  word={} finals={:?}", word, sub_finals); }
         // 儿化
         let (si2, sf2) = merge_erhua(&sub_initials, &sub_finals, word, pos);
         for (c, v) in si2.iter().zip(sf2.iter()) {
@@ -250,7 +255,7 @@ fn assemble_phones(seg: &str, seg_cut: &[(String, String)], pinyins: &[String], 
                     }
                 }
                 let pinyin = pinyin;
-                if let Some(sym) = p2s.get(&pinyin) {
+                if let Some(sym) = p2s.get(pinyin.as_str()) {
                     let mut sp = sym.split(' ');
                     let new_c = sp.next().unwrap_or("").to_string();
                     let new_v = sp.next().unwrap_or("").to_string();

@@ -54,9 +54,10 @@ impl G2PW {
         }
         let mut labels: Vec<String> = labels_set.into_iter().collect();
         labels.sort();
+        let label_idx: HashMap<&String, usize> = labels.iter().enumerate().map(|(i, l)| (l, i)).collect();
         let mut char2phonemes: HashMap<char, Vec<usize>> = HashMap::new();
         for (ch, b) in &poly_raw {
-            if let Some(idx) = labels.iter().position(|x| x == b) {
+            if let Some(&idx) = label_idx.get(b) {
                 char2phonemes.entry(*ch).or_default().push(idx);
             }
         }
@@ -207,23 +208,6 @@ impl G2PW {
         // tokenize + map（简化：直接 wordpiece 逐词）
         let tokens = self.tokenizer.tokenize(&text);
         // 找 query 位置：text2token 映射（简化：按字符计数定位）
-        let mut text2token = vec![0usize; chars.len()];
-        {
-            let mut ti = 0usize;
-            for (ci, _ch) in chars.iter().enumerate() {
-                while ti < tokens.len() && text2token[ci] == 0 && ti > 0 {
-                    // 简单：每个 token 消耗至少1字符
-                    break;
-                }
-                text2token[ci] = ti;
-                let tok = &tokens[ti.min(tokens.len() - 1)];
-                let tmp = tok.trim_start_matches("##");
-                let _ = tmp;
-                if tok.starts_with("##") { /* substep */ }
-                else { ti += 1; }
-            }
-        }
-        let _ = text2token;
         // text2token: 每个字符到其 token 起始（对齐 tokenize_and_map）
         // 简化逐字符累计：每个 token 消耗 len(token) 个字符（## 前缀不计）
         let mut text2token: Vec<usize> = vec![0; chars.len()];
@@ -249,7 +233,7 @@ impl G2PW {
         // 构造输入
         let proc_tokens: Vec<String> = {
             let mut v = vec!["[CLS]".to_string()];
-            v.extend(tokens.iter().cloned());
+            v.extend(tokens);
             v.push("[SEP]".to_string());
             v
         };
@@ -281,10 +265,9 @@ impl G2PW {
         let pred_label: Option<String> = {
             let out = ort_ok(self.session.run(feed))?;
             let (_sh, probs_slice) = out[0].try_extract_tensor::<f32>()?;
-            let probs_vec: Vec<f32> = probs_slice.iter().copied().collect();
             let row_len = nlabels;
             let pred = (0..row_len).fold(0usize, |best, i| {
-                if probs_vec[i] > probs_vec[best] { i } else { best }
+                if probs_slice[i] > probs_slice[best] { i } else { best }
             });
             self.labels.get(pred).cloned()
         };
@@ -308,13 +291,13 @@ impl G2PW {
             for index in 0..n {
                 let word: String = chars[..index + 1].iter().collect();
                 if self.prefix_set.contains(&word) {
-                    matched = word.clone();
+                    matched = word;
                 } else {
                     if !matched.is_empty() {
-                        words.push(matched.clone());
+                        words.push(std::mem::take(&mut matched));
                         remain = chars[index..].iter().collect();
                     } else {
-                        words.push(word.clone());
+                        words.push(word);
                         remain = chars[index + 1..].iter().collect();
                     }
                     yielded = true;
@@ -322,8 +305,8 @@ impl G2PW {
                 }
             }
             if !yielded {
-                if !matched.is_empty() { words.push(matched); }
-                else if !remain.is_empty() { words.push(remain.clone()); }
+                if !matched.is_empty() { words.push(std::mem::take(&mut matched)); }
+                else if !remain.is_empty() { words.push(remain); }
                 break;
             }
         }

@@ -47,20 +47,19 @@ impl ArModel {
     /// 注意力 mask [1, heads, L, L] bool，True=屏蔽（与快照一致）
     pub fn build_mask(n: usize, p: usize, heads: usize) -> Vec<bool> {
         let l = n + p;
-        let mut base = vec![false; l * l];
-        for r in 0..n {
-            for c in n..l {
-                base[r * l + c] = true;
-            }
-        }
-        for i in 0..p {
-            for j in (i + 1)..p {
-                base[(n + i) * l + (n + j)] = true;
-            }
-        }
         let mut out = vec![false; heads * l * l];
         for h in 0..heads {
-            out[h * l * l..(h + 1) * l * l].copy_from_slice(&base);
+            let o = h * l * l;
+            for r in 0..n {
+                for c in n..l {
+                    out[o + r * l + c] = true;
+                }
+            }
+            for i in 0..p {
+                for j in (i + 1)..p {
+                    out[o + (n + i) * l + (n + j)] = true;
+                }
+            }
         }
         out
     }
@@ -81,13 +80,10 @@ impl ArModel {
         let n = phones.len();
         let p = prompts.len();
         let l = n + p;
-        let phones_t = Tensor::from_array(Array::from_shape_vec((1usize, n), phones.to_vec())?)?;
-        let bert_t = Tensor::from_array(Array::from_shape_vec((1usize, 1024, n), bert.to_vec())?)?;
-        let prompts_t = Tensor::from_array(Array::from_shape_vec((1usize, p), prompts.to_vec())?)?;
-        let mask_t = Tensor::from_array(Array::from_shape_vec(
-            (1usize, self.num_head, l, l),
-            mask.to_vec(),
-        )?)?;
+        let phones_t = TensorRef::from_array_view(([1usize, n], phones))?;
+        let bert_t = TensorRef::from_array_view(([1usize, 1024, n], bert))?;
+        let prompts_t = TensorRef::from_array_view(([1usize, p], prompts))?;
+        let mask_t = TensorRef::from_array_view(([1usize, self.num_head, l, l], mask))?;
 
         let outputs = ort_ok(self.prompt.run(ort::inputs![
             "phones" => phones_t,
@@ -157,13 +153,13 @@ impl ArModel {
                 let step_outputs = ort_ok(self.step.run(feed))?;
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
-                k_data.clear();
-                v_data.clear();
                 for i in 0..self.num_layers {
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    k_data.push(kd.to_vec());
+                    k_data[i].clear();
+                    k_data[i].extend_from_slice(kd);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    v_data.push(vd.to_vec());
+                    v_data[i].clear();
+                    v_data[i].extend_from_slice(vd);
                 }
             }
             idx += 1;
@@ -192,13 +188,10 @@ impl ArModel {
         let n = phones.len();
         let p = prompts.len();
         let l = n + p;
-        let phones_t = Tensor::from_array(Array::from_shape_vec((1usize, n), phones.to_vec())?)?;
-        let bert_t = Tensor::from_array(Array::from_shape_vec((1usize, 1024, n), bert.to_vec())?)?;
-        let prompts_t = Tensor::from_array(Array::from_shape_vec((1usize, p), prompts.to_vec())?)?;
-        let mask_t = Tensor::from_array(Array::from_shape_vec(
-            (1usize, self.num_head, l, l),
-            mask.to_vec(),
-        )?)?;
+        let phones_t = TensorRef::from_array_view(([1usize, n], phones))?;
+        let bert_t = TensorRef::from_array_view(([1usize, 1024, n], bert))?;
+        let prompts_t = TensorRef::from_array_view(([1usize, p], prompts))?;
+        let mask_t = TensorRef::from_array_view(([1usize, self.num_head, l, l], mask))?;
         let outputs = ort_ok(self.prompt.run(ort::inputs![
             "phones" => phones_t,
             "bert" => bert_t,
@@ -271,13 +264,13 @@ impl ArModel {
                 let step_outputs = ort_ok(self.step.run(feed))?;
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
-                k_data.clear();
-                v_data.clear();
                 for i in 0..self.num_layers {
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    k_data.push(kd.to_vec());
+                    k_data[i].clear();
+                    k_data[i].extend_from_slice(kd);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    v_data.push(vd.to_vec());
+                    v_data[i].clear();
+                    v_data[i].extend_from_slice(vd);
                 }
             }
             idx += 1;

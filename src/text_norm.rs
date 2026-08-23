@@ -1,8 +1,20 @@
 //! 中文文本规范化（复刻 zh_normalization：日期/时间/电话/温度/量词/数学/数字）
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use regex::Regex;
 
 const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+
+// 正则一次性编译缓存（编译成本远高于匹配；保持原 `if let Ok(re)` 错误语义）
+static RE_TEMPERATURE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_TIME_RANGE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_TIME: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_DATE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_PERCENT: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_DECIMAL: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_QUANT: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_DEFAULT_NUM: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static RE_NUM_FALLBACK: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
 
 pub fn make_t2s_from_source() -> HashMap<char, char> {
     let src = std::fs::read_to_string("GPT_SoVITS/text/zh_normalization/char_convert.py").unwrap_or_default();
@@ -192,18 +204,18 @@ pub fn normalize_sentence(sentence: &str, t2s: &HashMap<char, char>) -> String {
     let mut s = tranditional_to_simplified(sentence, t2s);
     s = s.chars().map(f2h).collect();
     // 温度
-    if let Ok(re) = Regex::new(crate::norm_re::RE_TEMPERATURE) {
+    if let Ok(re) = RE_TEMPERATURE.get_or_init(|| Regex::new(crate::norm_re::RE_TEMPERATURE)) {
         s = re.replace_all(&s, replace_temperature).to_string();
     }
     // 时间范围 + 时间
-    if let Ok(re) = Regex::new(crate::norm_re::RE_TIME_RANGE) {
+    if let Ok(re) = RE_TIME_RANGE.get_or_init(|| Regex::new(crate::norm_re::RE_TIME_RANGE)) {
         s = re.replace_all(&s, replace_time).to_string();
     }
-    if let Ok(re) = Regex::new(crate::norm_re::RE_TIME) {
+    if let Ok(re) = RE_TIME.get_or_init(|| Regex::new(crate::norm_re::RE_TIME)) {
         s = re.replace_all(&s, replace_time).to_string();
     }
     // 日期（年/月/日）—— 在通用数字前
-    if let Ok(re) = Regex::new(crate::norm_re::RE_DATE) {
+    if let Ok(re) = RE_DATE.get_or_init(|| Regex::new(crate::norm_re::RE_DATE)) {
         s = re.replace_all(&s, |caps: &regex::Captures| {
             let year = caps.get(1).map(|x| x.as_str()).unwrap_or("");
             let month = caps.get(3).map(|x| x.as_str()).unwrap_or("");
@@ -223,7 +235,7 @@ pub fn normalize_sentence(sentence: &str, t2s: &HashMap<char, char>) -> String {
         }).to_string();
     }
     // 百分号
-    if let Ok(re) = Regex::new(r"(-?)(\d+(\.\d+)?)%") {
+    if let Ok(re) = RE_PERCENT.get_or_init(|| Regex::new(r"(-?)(\d+(\.\d+)?)%")) {
         s = re.replace_all(&s, |m: &regex::Captures| {
             let sign = m.get(1).map(|x| x.as_str()).unwrap_or("");
             let pct = m.get(2).map(|x| x.as_str()).unwrap_or("");
@@ -234,7 +246,7 @@ pub fn normalize_sentence(sentence: &str, t2s: &HashMap<char, char>) -> String {
     // 手机号 + 固话（手动扫描数字串，避免 lookbehind；匹配 Python RE_MOBILE_PHONE/RE_TELEPHONE 语义）
     s = replace_phones(&s);
     // 小数（RE_DECIMAL）
-    if let Ok(re) = Regex::new(crate::norm_re::RE_DECIMAL) {
+    if let Ok(re) = RE_DECIMAL.get_or_init(|| Regex::new(crate::norm_re::RE_DECIMAL)) {
         s = re.replace_all(&s, |m: &regex::Captures| {
             let pure = m.get(5).map(|x| x.as_str()).unwrap_or("");
             if !pure.is_empty() { return num2str(pure); }
@@ -245,7 +257,7 @@ pub fn normalize_sentence(sentence: &str, t2s: &HashMap<char, char>) -> String {
         }).to_string();
     }
     // 量词（RE_QUANT: 数字+量词 -> 中文数词+量词，二->两）
-    if let Ok(re) = Regex::new(crate::norm_re::RE_QUANT) {
+    if let Ok(re) = RE_QUANT.get_or_init(|| Regex::new(crate::norm_re::RE_QUANT)) {
         s = re.replace_all(&s, |m: &regex::Captures| {
             let num = m.get(1).map(|x| x.as_str()).unwrap_or("");
             let extra = m.get(2).map(|x| x.as_str()).unwrap_or("");
@@ -257,7 +269,7 @@ pub fn normalize_sentence(sentence: &str, t2s: &HashMap<char, char>) -> String {
         }).to_string();
     }
     // 三位以上数字逐位读（RE_DEFAULT_NUM）
-    if let Ok(re) = Regex::new(crate::norm_re::RE_DEFAULT_NUM) {
+    if let Ok(re) = RE_DEFAULT_NUM.get_or_init(|| Regex::new(crate::norm_re::RE_DEFAULT_NUM)) {
         s = re.replace_all(&s, |m: &regex::Captures| {
             verbalize_digit(m.get(0).unwrap().as_str(), true)
         }).to_string();

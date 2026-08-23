@@ -57,6 +57,8 @@ impl RefFeatureModel {
         let mut wav16k = Vec::with_capacity(wav16k_base.len() + 9600);
         wav16k.extend_from_slice(&wav16k_base);
         wav16k.extend(std::iter::repeat(0.0f32).take(9600));
+        // 3) 16k -> fbank（纯函数；提前计算，以便 hubert 输入张量 move wav16k）
+        let fb = audio::kaldi_fbank(&wav16k, 80, 16000.0);
         // hubert -> features [1,768,T]
         let w_t = Tensor::from_array(Array::from_shape_vec((1usize, wav16k.len()), wav16k.clone())?)?;
         let out = ort_ok(self.hubert.run(ort::inputs!["wav16k" => w_t]))?;
@@ -64,22 +66,22 @@ impl RefFeatureModel {
         let hf: Vec<f32> = hubert_feat.iter().copied().collect();
         let te = (hf.len() / 768) as usize;
         // extract_latent -> codes [1,1,T/2]
-        let h_t = Tensor::from_array(Array::from_shape_vec((1usize, 768, te), hf.clone())?)?;
+        let h_t = Tensor::from_array(Array::from_shape_vec((1usize, 768, te), hf)?)?;
         let out2 = ort_ok(self.latent.run(ort::inputs!["hubert" => h_t]))?;
         let (_s2, codes) = out2[0].try_extract_tensor::<i64>()?;
         let prompt_semantic: Vec<i64> = codes.iter().copied().collect();
         // 2) 32k 路径: raw32 = resample(audio, sr, 32000)；归一化 + STFT refer_spec
         let raw32 = audio::resample_simple(&audio_raw, sr, 32000);
+        let raw32_len = raw32.len();
         let maxx = raw32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let y: Vec<f32> = if maxx > 1.0 {
             raw32.iter().map(|&v| v / maxx.min(2.0)).collect()
         } else {
-            raw32.clone()
+            raw32
         };
         let mag = audio::magnitude_spectrogram(&y, 2048, 320, 2048, false);
-        eprintln!("[REF] raw32={} maxx={} mag.len={}", raw32.len(), maxx, mag.len());
-        // 3) 16k -> fbank -> eres2net -> sv_emb [20480]
-        let fb = audio::kaldi_fbank(&wav16k, 80, 16000.0);
+        eprintln!("[REF] raw32={} maxx={} mag.len={}", raw32_len, maxx, mag.len());
+        // 3) fbank 已在上方提前计算 -> eres2net -> sv_emb [20480]
         let frames = fb.len() / 80;
         let fb_t = Tensor::from_array(Array::from_shape_vec((1usize, frames, 80), fb)?)?;
         let out3 = ort_ok(self.eres2net.run(ort::inputs!["fbank" => fb_t]))?;

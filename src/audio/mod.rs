@@ -145,11 +145,13 @@ pub fn stft_frames(
     let frames = if y.len() >= n_fft { (y.len() - n_fft) / hop + 1 } else { 0 };
     let bins = n_fft / 2 + 1;
     let mut out = Vec::with_capacity(frames * bins);
+    let mut buf: Vec<Complex<f32>> = Vec::with_capacity(n_fft);
     for f in 0..frames {
         let start = f * hop;
-        let mut buf: Vec<Complex<f32>> = (0..n_fft)
-            .map(|i| Complex::new(y[start + i] * win_v[i], 0.0))
-            .collect();
+        buf.clear();
+        for i in 0..n_fft {
+            buf.push(Complex::new(y[start + i] * win_v[i], 0.0));
+        }
         fft.process(&mut buf);
         for b in 0..bins {
             out.push((buf[b].re, buf[b].im));
@@ -233,10 +235,12 @@ pub fn kaldi_fbank(waveform: &[f32], num_mel_bins: usize, sample_freq: f32) -> V
     let fft = planner.plan_fft_forward(padded_window_size);
     let num_fft_bins = padded_window_size / 2;
     let mut spectrum = vec![0.0f32; m * (num_fft_bins + 1)];
+    let mut buf: Vec<Complex<f32>> = Vec::with_capacity(padded_window_size);
     for i in 0..m {
-        let mut buf: Vec<Complex<f32>> = (0..padded_window_size)
-            .map(|j| Complex::new(padded[i * padded_window_size + j], 0.0))
-            .collect();
+        buf.clear();
+        for j in 0..padded_window_size {
+            buf.push(Complex::new(padded[i * padded_window_size + j], 0.0));
+        }
         fft.process(&mut buf);
         for b in 0..num_fft_bins + 1 {
             spectrum[i * (num_fft_bins + 1) + b] = buf[b].re * buf[b].re + buf[b].im * buf[b].im;
