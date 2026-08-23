@@ -28,6 +28,9 @@
 # 记忆文档（磁盘保留，git 排除）
 /docs/
 
+# 模型对拍基准（与具体模型绑定，不入库；测试需自行生成）
+/models/golden/
+
 # iterate 运行时与配置（磁盘保留，git 排除）
 /.iterate/
 /iterate.config.yaml
