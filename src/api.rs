@@ -282,6 +282,7 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
     let (prompt_phones, prompt_bert, text_phones, text_bert) = match get_text_features(state, req, version).await {
         Ok(v) => v,
         Err(e) => {
+            eprintln!("[TEXT-FAIL] text={:?} lang={:?} error={e}", req.text, req.text_lang);
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({"message": "text feature failed", "Exception": e.to_string()})),
@@ -714,10 +715,22 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
     // 参考音频（多参考：主参考 + aux 参考；Arc 缓存命中零拷贝）
     let mut refs: Vec<Arc<RefFeature>> = Vec::new();
     let t_ref0 = std::time::Instant::now();
-    refs.push(get_ref_feature(state, &req.ref_audio_path, &state.version).await?);
+    match get_ref_feature(state, &req.ref_audio_path, &state.version).await {
+        Ok(rf) => refs.push(rf),
+        Err(e) => {
+            eprintln!("[REF-FAIL] ref_audio_path={:?} error={e}", req.ref_audio_path);
+            return Err(anyhow::anyhow!("ref feature failed for {:?}: {e}", req.ref_audio_path));
+        }
+    }
     for p in &req.aux_ref_audio_paths {
         if !p.is_empty() {
-            refs.push(get_ref_feature(state, p, &state.version).await?);
+            match get_ref_feature(state, p, &state.version).await {
+                Ok(rf) => refs.push(rf),
+                Err(e) => {
+                    eprintln!("[REF-FAIL] aux_ref_audio_path={:?} error={e}", p);
+                    return Err(anyhow::anyhow!("aux ref feature failed for {:?}: {e}", p));
+                }
+            }
         }
     }
     crate::logd!(2, "[REF] {:?} prompt_semantic={} refer_spec_bins={} sv_emb={} 耗时={:.0}ms",
