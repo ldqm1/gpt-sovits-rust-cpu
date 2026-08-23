@@ -18,7 +18,7 @@ import requests
 # 项目内默认资源（相对于本脚本所在目录）
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REF_AUDIO_DEFAULT = os.path.join(BASE_DIR, "gpt-sovits-rs", "testcases", "ref_audio", "ref_audio_48k_mono.wav")
-PROMPT_DEFAULT = "这里的街道那么漂亮，还有大大的圣诞树，言叶都是第一次见到呢"
+PROMPT_DEFAULT = "参考音频文本"
 TEXT_DEFAULT = "你好，我今年25岁，住在北京。今天气温20摄氏度，我买了3个苹果花了5块钱。"
 STREAM_TEXT_DEFAULT = "这是一段流式语音合成的测试文本，用来测量首个音频块的输出时间。"
 
