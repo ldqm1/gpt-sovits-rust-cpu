@@ -197,8 +197,13 @@ gpt_sovits_rs.exe v2ProPlus
 - **想用原始模型跑**：不设 `AR_MODEL_P3`，用 `ar_step.onnx` 即可（慢约 60%）。
 - **Linux/macOS**：需自行编译（见源码仓库 README），onnxruntime 用系统安装版。
 '@
-Set-Content -Path (Join-Path $out "README.md") -Value $readme -Encoding UTF8
-Write-Host "  已写 README.md"
+$readmePath = Join-Path $out "README.md"
+if (Test-Path $readmePath) {
+    Write-Host "  README.md 已存在，保留现有版本（不覆盖）"
+} else {
+    Set-Content -Path $readmePath -Value $readme -Encoding UTF8
+    Write-Host "  已写 README.md"
+}
 
 # 7) 用户模型放置说明（放 onnx 目录里的说明文件）
 $model_readme = @'
