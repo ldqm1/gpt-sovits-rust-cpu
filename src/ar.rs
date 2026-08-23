@@ -76,8 +76,12 @@ impl ArModel {
             KvLayout::Ldh => (k3.to_vec(), v3.to_vec()),
             KvLayout::HdhL => {
                 let l = k3.len() / d;
+                // P1.1：预分配最大行数（l + AR 上限 1500 + 余量），避免每步整层替换时 Vec realloc 拷贝
+                let max_len = l + 1512;
                 let mut k4 = vec![0.0f32; h * dh * l]; // 连续 (H,Dh,L)：k4[h*dh*l + d*l + row]
                 let mut v4 = vec![0.0f32; h * l * dh]; // 连续 (H,L,Dh)：v4[h*l*dh + row*dh + d]
+                k4.reserve(h * dh * max_len - k4.len());
+                v4.reserve(h * max_len * dh - v4.len());
                 // K3[row][h*dh+d] -> K4[h][d][row]
                 for (li, row) in k3.chunks(d).enumerate() {
                     for hh in 0..h {
@@ -259,12 +263,29 @@ impl ArModel {
                 let step_outputs = ort_ok(self.step.run(feed))?;
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
+                let mut ks: Vec<&[f32]> = Vec::with_capacity(self.num_layers);
+                let mut vs: Vec<&[f32]> = Vec::with_capacity(self.num_layers);
                 for i in 0..self.num_layers {
-                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V；HdhL 下 K scatter / V 连续）
+                    // P1.1：HdhL 下模型输出即完整下一状态（[历史;新帧]），整层缓存；
+                    // 24 层 memcpy 并行以利用多核带宽（单线程 17MB ≈ 3.7ms）。
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut k_data[i], kd, cur_len, false);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut v_data[i], vd, cur_len, true);
+                    if self.kv_layout == KvLayout::HdhL {
+                        ks.push(kd);
+                        vs.push(vd);
+                    } else {
+                        Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut k_data[i], kd, cur_len, false);
+                        Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut v_data[i], vd, cur_len, true);
+                    }
+                }
+                if self.kv_layout == KvLayout::HdhL {
+                    use rayon::prelude::*;
+                    ks.par_iter()
+                        .zip(k_data.par_iter_mut())
+                        .for_each(|(src, dst)| { dst.clear(); dst.extend_from_slice(src); });
+                    vs.par_iter()
+                        .zip(v_data.par_iter_mut())
+                        .for_each(|(src, dst)| { dst.clear(); dst.extend_from_slice(src); });
                 }
             }
             idx += 1;
@@ -377,12 +398,29 @@ impl ArModel {
                 let step_outputs = ort_ok(self.step.run(feed))?;
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
+                let mut ks: Vec<&[f32]> = Vec::with_capacity(self.num_layers);
+                let mut vs: Vec<&[f32]> = Vec::with_capacity(self.num_layers);
                 for i in 0..self.num_layers {
-                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V；HdhL 下 K scatter / V 连续）
+                    // P1.1：HdhL 下模型输出即完整下一状态（[历史;新帧]），整层缓存；
+                    // 24 层 memcpy 并行以利用多核带宽（单线程 17MB ≈ 3.7ms）。
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut k_data[i], kd, cur_len, false);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut v_data[i], vd, cur_len, true);
+                    if self.kv_layout == KvLayout::HdhL {
+                        ks.push(kd);
+                        vs.push(vd);
+                    } else {
+                        Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut k_data[i], kd, cur_len, false);
+                        Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut v_data[i], vd, cur_len, true);
+                    }
+                }
+                if self.kv_layout == KvLayout::HdhL {
+                    use rayon::prelude::*;
+                    ks.par_iter()
+                        .zip(k_data.par_iter_mut())
+                        .for_each(|(src, dst)| { dst.clear(); dst.extend_from_slice(src); });
+                    vs.par_iter()
+                        .zip(v_data.par_iter_mut())
+                        .for_each(|(src, dst)| { dst.clear(); dst.extend_from_slice(src); });
                 }
             }
             idx += 1;
