@@ -465,11 +465,23 @@ impl ArModel {
             let mut feed: Vec<(String, SessionInputValue)> = Vec::with_capacity(2 + 2 * self.num_layers);
             feed.push(("token".into(), token_t.into()));
             feed.push(("pos".into(), pos_t.into()));
-            for i in 0..self.num_layers {
-                let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
-                let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
-                feed.push((kv_names[2 * i].clone(), kt.into()));
-                feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+            if self.kv_layout == KvLayout::HLDh {
+                // P3：固定 MAXL 视图 + cur_len 输入
+                for i in 0..self.num_layers {
+                    let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], self.max_len, false)?;
+                    let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], self.max_len, true)?;
+                    feed.push((kv_names[2 * i].clone(), kt.into()));
+                    feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+                }
+                let cl_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![cur_len as i64])?)?;
+                feed.push(("cur_len".into(), cl_t.into()));
+            } else {
+                for i in 0..self.num_layers {
+                    let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
+                    let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
+                    feed.push((kv_names[2 * i].clone(), kt.into()));
+                    feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+                }
             }
             {
                 let step_outputs = ort_ok(self.step.run(feed))?;
