@@ -82,6 +82,64 @@ impl ArModel {
         Ok(Self { prompt, step, num_layers, num_head, model_dim, eos, kv_layout, max_len: 2048 })
     }
 
+    /// 启动预热：跑一次 prompt.run + 1 步 step.run，触发 ORT 图优化 / arena / kernel 选择，
+    /// 消除生产首个请求的一次性初始化开销（首段 AR 实测 1201→~400ms 级）。
+    /// 仅 dummy 输入，不改变数值路径。
+    pub fn warmup(&mut self) -> Result<()> {
+        let n = 1usize;
+        let p = 1usize;
+        let l = n + p;
+        let phones_t = TensorRef::from_array_view(([1usize, n], &[0i64][..]))?;
+        let bert_t = TensorRef::from_array_view(([1usize, 1024, n], &[0.0f32; 1024][..]))?;
+        let prompts_t = TensorRef::from_array_view(([1usize, p], &[0i64][..]))?;
+        let mask = Self::build_mask(n, p, self.num_head);
+        let mask_t = TensorRef::from_array_view(([1usize, self.num_head, l, l], &mask[..]))?;
+        let outputs = ort_ok(self.prompt.run(ort::inputs![
+            "phones" => phones_t,
+            "bert" => bert_t,
+            "prompts" => prompts_t,
+            "attn_mask" => mask_t,
+        ]))?;
+        // 初始化 KV（与 generate 一致）
+        let mut k_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
+        let mut v_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
+        for i in 0..self.num_layers {
+            let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
+            let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
+            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd, self.max_len);
+            k_data.push(k);
+            v_data.push(v);
+        }
+        // 1 步 step.run（dummy token/pos）
+        let token_t = Tensor::from_array(Array::from_shape_vec((1usize, 1), vec![0i64])?)?;
+        let pos_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![p as i64])?)?;
+        let cur_len = l;
+        let mut feed: Vec<(String, SessionInputValue)> = Vec::with_capacity(2 + 2 * self.num_layers);
+        feed.push(("token".into(), token_t.into()));
+        feed.push(("pos".into(), pos_t.into()));
+        if self.kv_layout == KvLayout::HLDh {
+            for i in 0..self.num_layers {
+                let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], self.max_len, false)?;
+                let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], self.max_len, true)?;
+                feed.push((format!("in_k_{i}"), kt.into()));
+                feed.push((format!("in_v_{i}"), vt.into()));
+            }
+            let cl_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![cur_len as i64])?)?;
+            feed.push(("cur_len".into(), cl_t.into()));
+        } else {
+            for i in 0..self.num_layers {
+                let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
+                let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
+                feed.push((format!("in_k_{i}"), kt.into()));
+                feed.push((format!("in_v_{i}"), vt.into()));
+            }
+        }
+        let step_outputs = ort_ok(self.step.run(feed))?;
+        let (_s, d) = step_outputs[0].try_extract_tensor::<f32>()?;
+        std::hint::black_box(d.len());
+        Ok(())
+    }
+
     /// 4D 模式下每层 KV 的 head_dim（K: H×Dh×L，V: H×L×Dh）
     #[allow(dead_code)]
     fn head_dim(&self) -> usize {

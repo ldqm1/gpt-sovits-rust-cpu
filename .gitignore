@@ -33,9 +33,10 @@
 /iterate.config.yaml
 /iterate.config.yaml.bak-*
 
-# ar_prof / 成品语音测试的输出（运行后散落根目录）
+# ar_prof / sovits_prof / 成品语音测试的输出（运行后散落根目录）
 /ar_prof_*.json
 /ar_prof_matmul.csv
+/sovits_prof_*.json
 
 # 调试产物（git 排除）
 /testcases/**/DEBUG_*.npz

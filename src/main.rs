@@ -45,6 +45,23 @@ async fn main() -> anyhow::Result<()> {
         sovs.push(SoVitsDecoder::new(sovits_file)?);
     }
     let sovits = Arc::new(ModelPool::new(sovs));
+    // P5：启动预热 —— ORT 首次 run 会做图优化/arena/kernel 选择（实测首段 SoVITS 3184→~1400ms，
+    // AR 首段 1201→~400ms），把一次性初始化移到启动阶段，避免第一个请求被拖慢。
+    {
+        let t0 = std::time::Instant::now();
+        let rt = tokio::runtime::Handle::current();
+        let mut n_ar = 0usize;
+        let mut n_sov = 0usize;
+        for _ in 0..n_inst {
+            let mut g = rt.block_on(ar.acquire());
+            if g.get_mut().warmup().is_ok() { n_ar += 1; }
+        }
+        for _ in 0..n_inst {
+            let mut g = rt.block_on(sovits.acquire());
+            if g.get_mut().warmup().is_ok() { n_sov += 1; }
+        }
+        println!("warmup done: ar={n_ar} sovits={n_sov} in {:.1}s", t0.elapsed().as_secs_f64());
+    }
     // Rust 参考特征模型（hubert+extract_latent+eres2net ONNX；仅 v2ProPlus）
     let ref_model = if version == "v2ProPlus" {
         Some(Arc::new(Mutex::new(

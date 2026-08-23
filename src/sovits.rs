@@ -103,7 +103,8 @@ impl SoVitsDecoder {
             let b = ort_ok(Session::builder())?;
             // 之前为排查动态 Slice/overlap 差异临时禁用图优化；mismatch 已修复（of 布局），恢复默认优化以提速
             let b = ort_ok(b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::All))?;
-            let sovits_threads: String = std::env::var("SOVITS_THREADS").unwrap_or("8".to_string());
+            // P5 线程矩阵结论：SoVITS 带宽受限，4 线程已接近最优；流水线里省线程给 AR（(8,4) 最优）
+            let sovits_threads: String = std::env::var("SOVITS_THREADS").unwrap_or("4".to_string());
             let b = ort_ok(b.with_config_entry("session.intra_op.num_threads", &sovits_threads))?;
             let mut b = ort_ok(b.with_execution_providers([CPU::default().build()]))?;
             *slot = Some(ort_ok(b.commit_from_file(p.to_str().ok_or_else(|| anyhow::anyhow!("bad path"))?))?);
@@ -147,6 +148,34 @@ impl SoVitsDecoder {
         let outputs = ort_ok(self.session.run(feed))?;
         let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
         Ok(data.to_vec())
+    }
+
+    /// 启动预热：用最小合法输入跑一次 session.run，触发 ORT 图优化 / arena 建立 / kernel 选择，
+    /// 把首次请求的一次性初始化开销移到启动阶段（实测首段 decode 3184→~1400ms）。
+    /// 不改变任何数值路径（仅 dummy 输入，输出丢弃）。
+    pub fn warmup(&mut self) -> Result<()> {
+        let l = 1usize;
+        let n = 1usize;
+        let t = 1usize;
+        let codes_t = Tensor::from_array(Array::from_shape_vec((1usize, 1, l), vec![0i64])?)?;
+        let text_t = Tensor::from_array(Array::from_shape_vec((1usize, n), vec![0i64])?)?;
+        let refer_t = Tensor::from_array(Array::from_shape_vec((1usize, 1025, t), vec![0.0f32; 1025])?)?;
+        let noise_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, 2 * l), vec![0.0f32; 192 * 2])?)?;
+        let has_sv = self.session.inputs().iter().any(|i| i.name() == "sv_emb");
+        let mut feed: Vec<(String, SessionInputValue)> = vec![
+            ("codes".into(), codes_t.into()),
+            ("text".into(), text_t.into()),
+            ("refer".into(), refer_t.into()),
+        ];
+        if has_sv {
+            let sv_t = Tensor::from_array(Array::from_shape_vec((1usize, 20480), vec![0.0f32; 20480])?)?;
+            feed.push(("sv_emb".into(), sv_t.into()));
+        }
+        feed.push(("noise".into(), noise_t.into()));
+        let out = ort_ok(self.session.run(feed))?;
+        let (_s, data) = out[0].try_extract_tensor::<f32>()?;
+        std::hint::black_box(data.len());
+        Ok(())
     }
 
     /// 变速解码（speed != 1）：part1 -> 插值 -> part2。noise 长度必须 == speed_target_frames(l, speed)
