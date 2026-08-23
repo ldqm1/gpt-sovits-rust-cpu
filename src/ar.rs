@@ -107,6 +107,13 @@ impl ArModel {
                         let base = hh * dh;
                         for dd in 0..dh {
                             k4[hh * (max_len * dh) + li * dh + dd] = row[base + dd];
+                        }
+                    }
+                }
+                for (li, row) in v3.chunks(d).enumerate() {
+                    for hh in 0..h {
+                        let base = hh * dh;
+                        for dd in 0..dh {
                             v4[hh * (max_len * dh) + li * dh + dd] = row[base + dd];
                         }
                     }
@@ -329,8 +336,17 @@ impl ArModel {
                 for i in 0..self.num_layers {
                     // P1.1：HdhL 下模型输出即完整下一状态（[历史;新帧]），整层缓存；
                     // 24 层 memcpy 并行以利用多核带宽（单线程 17MB ≈ 3.7ms）。
-                    let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
+                    // HLDh（P3）：模型输出为交替帧 k_frame_i/v_frame_i（[logits, attn, k0,v0,k1,v1,...]）
+                    let (_, kd) = if self.kv_layout == KvLayout::HLDh {
+                        step_outputs[2 + 2 * i].try_extract_tensor::<f32>()?
+                    } else {
+                        step_outputs[1 + i].try_extract_tensor::<f32>()?
+                    };
+                    let (_, vd) = if self.kv_layout == KvLayout::HLDh {
+                        step_outputs[3 + 2 * i].try_extract_tensor::<f32>()?
+                    } else {
+                        step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?
+                    };
                     if self.kv_layout == KvLayout::HdhL {
                         ks.push(kd);
                         vs.push(vd);
@@ -464,8 +480,17 @@ impl ArModel {
                 for i in 0..self.num_layers {
                     // P1.1：HdhL 下模型输出即完整下一状态（[历史;新帧]），整层缓存；
                     // 24 层 memcpy 并行以利用多核带宽（单线程 17MB ≈ 3.7ms）。
-                    let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
+                    // HLDh（P3）：模型输出为交替帧 k_frame_i/v_frame_i（[logits, attn, k0,v0,k1,v1,...]）
+                    let (_, kd) = if self.kv_layout == KvLayout::HLDh {
+                        step_outputs[2 + 2 * i].try_extract_tensor::<f32>()?
+                    } else {
+                        step_outputs[1 + i].try_extract_tensor::<f32>()?
+                    };
+                    let (_, vd) = if self.kv_layout == KvLayout::HLDh {
+                        step_outputs[3 + 2 * i].try_extract_tensor::<f32>()?
+                    } else {
+                        step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?
+                    };
                     if self.kv_layout == KvLayout::HdhL {
                         ks.push(kd);
                         vs.push(vd);

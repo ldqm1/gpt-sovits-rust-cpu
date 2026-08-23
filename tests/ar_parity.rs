@@ -47,6 +47,8 @@ fn ar_generate_parity() {
 
     let step_file = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
         "models/onnx/ar_step_nkv.onnx"
+    } else if std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false) {
+        "models/onnx/ar_step_p3.onnx"
     } else {
         "models/onnx/ar_step.onnx"
     };
