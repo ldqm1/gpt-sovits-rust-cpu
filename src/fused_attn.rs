@@ -63,47 +63,44 @@ impl Operator for FusedAttnOp {
             let cur_len = cl[0] as usize; // 历史有效列数
             let lp = cur_len + 1;         // 含本步新帧
             let maxl = k_s[2] as usize;
-            let debug = std::env::var("AR_P3_DEBUG").map(|v| v == "1").unwrap_or(false);
-            if debug {
-                eprintln!("FusedAttn kernel: h={h} cur_len={cur_len} maxl={maxl} k_len={} v_len={} q_len={} kn_len={} vn_len={}",
-                    kh.len(), vh.len(), qu.len(), kn.len(), vn.len());
-            }
             let mut o = ctx.output(0, vec![1, h as i64, 1, dh as i64])?.ok_or_else(|| ort::Error::new("o"))?;
             let (_, oref) = o.try_extract_tensor_mut::<f32>()?;
-            for hh in 0..h {
+            // P4.1：head 级 rayon 并行（层间有 hidden 依赖，只能并 head；每 head 独立）。q/k/v 只读共享。
+            use rayon::prelude::*;
+            oref.par_chunks_mut(dh).enumerate().for_each(|(hh, oblock)| {
                 let qo = hh * dh;
                 let ko = hh * maxl * dh; // k_hist[h][l][d]
                 let mut mx = -f32::INFINITY;
-                let mut scores = vec![0.0f32; lp];
-                // 历史前 cur_len 列
-                for li in 0..cur_len {
-                    let row = ko + li * dh;
+                let scores = {
+                    let mut sc = vec![0.0f32; lp];
+                    // 历史前 cur_len 列
+                    for li in 0..cur_len {
+                        let row = ko + li * dh;
+                        let mut s = 0.0f32;
+                        for d in 0..dh { s += qu[qo + d] * kh[row + d]; }
+                        sc[li] = s / SCALE_F;
+                        if sc[li] > mx { mx = sc[li]; }
+                    }
+                    // 本步新帧
                     let mut s = 0.0f32;
-                    for d in 0..dh { s += qu[qo + d] * kh[row + d]; }
-                    scores[li] = s / SCALE_F;
-                    if scores[li] > mx { mx = scores[li]; }
-                }
-                // 本步新帧
-                let mut s = 0.0f32;
-                let knrow = hh * dh;
-                for d in 0..dh { s += qu[qo + d] * kn[knrow + d]; }
-                scores[cur_len] = s / SCALE_F;
-                if scores[cur_len] > mx { mx = scores[cur_len]; }
+                    let knrow = hh * dh;
+                    for d in 0..dh { s += qu[qo + d] * kn[knrow + d]; }
+                    sc[cur_len] = s / SCALE_F;
+                    if sc[cur_len] > mx { mx = sc[cur_len]; }
+                    sc
+                };
                 let mut sum = 0.0f32;
-                for li in 0..lp { sum += (scores[li] - mx).exp(); }
-                for d in 0..dh { oref[hh * dh + d] = 0.0; }
+                for v in &scores { sum += (v - mx).exp(); }
+                for d in 0..dh { oblock[d] = 0.0; }
                 for li in 0..cur_len {
                     let w = (scores[li] - mx).exp() / sum;
                     let vrow = ko + li * dh;
-                    for d in 0..dh { oref[hh * dh + d] += w * vh[vrow + d]; }
+                    for d in 0..dh { oblock[d] += w * vh[vrow + d]; }
                 }
                 let w = (scores[cur_len] - mx).exp() / sum;
                 let vnrow = hh * dh;
-                for d in 0..dh { oref[hh * dh + d] += w * vn[vnrow + d]; }
-                if debug {
-                    eprintln!("  head{hh}: max={mx:.4} sum_exp={sum:.2} scores[0..3]={:?} out[..2]={:?}", &scores[..3.min(lp)], &oref[hh * dh..hh * dh + 2]);
-                }
-            }
+                for d in 0..dh { oblock[d] += w * vn[vnrow + d]; }
+            });
             Ok(())
         }))
     }
