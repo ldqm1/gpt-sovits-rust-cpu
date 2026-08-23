@@ -318,6 +318,51 @@ fn perf_report() {
     let avg_gap = if chunk_times.len() > 1 { (chunk_done[chunk_times.len() - 1] - chunk_done[0]) / (chunk_times.len() - 1) as f64 } else { 0.0 };
     println!("平均块间间隔 {avg_gap:.0} ms vs 预算 {budget:.0} ms → 生成速率 {} 播放速率", if avg_gap <= budget { "≥" } else { "<" });
     println!("流式成品 {dur_stream:.2}s 音频");
+
+    // ============ PREBUFFER 模拟：缓冲满才开始播放（1x 消费），找最小无卡顿预缓冲 ============
+    // 每块音频时长（去重叠前）：chunk_i 的音频毫秒 = 该块 token 数 × 1280 / 32000 × 1000
+    // 生产 prebuffer 按"累计音频字节 ≥ PREBUFFER_MS×64"触发播放
+    println!("\n== PREBUFFER_MS 模拟（生产 pacing：缓冲满才开始播放，1x 消费） ==");
+    // 先算每块累计音频时长（块音频 = chunk_len*UP_RATE 样本 → ms；首块去 overlap 用全量近似）
+    // 从 chunk_done 推块长：非首块 = STREAM_CHUNK(+尾块)，首块也是 STREAM_CHUNK
+    let mut cum_audio_ms = 0.0f64;
+    let mut cum_audio: Vec<f64> = Vec::new();
+    for i in 0..chunk_times.len() {
+        let len = if i == chunk_times.len() - 1 { dur_stream * 1000.0 - cum_audio_ms } else { budget };
+        cum_audio_ms += len;
+        cum_audio.push(cum_audio_ms);
+    }
+    let total_ms = cum_audio_ms;
+    println!("总音频 {total_ms:.0} ms, 各块累计音频 = {:?}", cum_audio.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>());
+    for pb in [0u64, 500, 800, 1000, 1200, 1500, 1800, 2000, 2500] {
+        // 播放开始时刻：首块完成后，累计音频 ≥ pb 的块完成时刻（生产按字节缓冲）
+        let mut play_start = f64::MAX;
+        for i in 0..chunk_times.len() {
+            if cum_audio[i] >= pb as f64 {
+                play_start = chunk_done[i];
+                break;
+            }
+        }
+        if play_start == f64::MAX { play_start = chunk_done[chunk_times.len() - 1]; }
+        // 模拟 1x 播放：检查任意时刻 buffer = 累计到达音频 - 已播放音频 ≥ 0
+        let mut min_buffer = f64::MAX;
+        let mut underflow = false;
+        for i in 0..chunk_times.len() {
+            // 在该块完成时刻：累计到达 = cum_audio[i]，已播放 = max(0, (chunk_done[i] - play_start)/1000*32000/1280/... 简化为 ms)
+            let consumed = if chunk_done[i] >= play_start { chunk_done[i] - play_start } else { 0.0 };
+            let buf = cum_audio[i] - consumed;
+            if buf < min_buffer { min_buffer = buf; }
+            if buf < 0.0 { underflow = true; }
+        }
+        // 结尾：播放到最后一块音频所需的剩余时间也要覆盖
+        let end_consumed = total_ms; // 播放完所需 = 总音频
+        let buf_end = total_ms - (chunk_done[chunk_times.len() - 1] - play_start);
+        if buf_end < 0.0 { underflow = true; }
+        let first_audio_delay = play_start; // 从流开始到首块音频可播
+        println!("  PREBUFFER={pb:>4}ms: 播放开始={play_start:6.0}ms（首音频延迟） 最小buffer={min_buffer:7.0}ms {}",
+            if underflow { "✗ 会卡顿" } else { "✓ 全程流畅" });
+        writeln!(csv, "prebuffer,{pb},{play_start:.0},{},\"min_buffer={min_buffer:.0}\"", if underflow { "stall" } else { "smooth" }).unwrap();
+    }
     writeln!(csv, "stream,stream_wall,{stream_wall:.1},ar_stream+chunk_decode").unwrap();
     writeln!(csv, "stream,first_audio_ms,{:.1},chunk={STREAM_CHUNK}", first_audio_ms.unwrap_or(0.0)).unwrap();
     writeln!(csv, "stream,chunks,{},\"times={}\"", chunk_times.len(), chunk_times.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(",")).unwrap();
