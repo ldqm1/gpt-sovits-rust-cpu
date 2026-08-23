@@ -162,6 +162,13 @@ fn bench_all() {
         black_box(out.tokens.len());
     });
 
+    stat("AR generate_streaming（冒烟）", 1, || {
+        let mut total = 0usize;
+        let out = ar.generate_streaming(&phones, &bert, &prompts, &mask, Some(1), 1.0, 1.0, 1.35, 50 * 54, 24,
+            |ct, _f| { total += ct.len(); Ok(()) }, &mut rand::thread_rng()).unwrap();
+        black_box((out.tokens.len(), total));
+    });
+
     stat("SoVITS decode（整段）", 3, || {
         let r = dec.decode(&codes, &text, &refer, &sv_emb, &noise).unwrap();
         black_box(r.len());

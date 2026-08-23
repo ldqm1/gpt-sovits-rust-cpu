@@ -96,13 +96,20 @@ impl ArModel {
         let mut tokens: Vec<i64> = Vec::new();
         let mut y: Vec<i64> = prompts.to_vec();
 
-        let mut k_data: Vec<Vec<f32>> = Vec::new();
-        let mut v_data: Vec<Vec<f32>> = Vec::new();
+        // KV cache（外部维护）：每层一个连续缓冲，初始为 prompt 阶段输出（l 行），
+        // 之后每步"增量追加"模型输出 KV 的最后一帧（模型输出 = [输入 KV; 新帧]，前缀与输入一致，
+        // 由 ar_parity 逐位对拍保证），避免每步整层写回 O(cur_len) 拷贝。
+        let mut k_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
+        let mut v_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
         for i in 0..self.num_layers {
             let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
-            k_data.push(kd.to_vec());
+            let mut kb = Vec::with_capacity(l * self.model_dim);
+            kb.extend_from_slice(kd);
+            k_data.push(kb);
             let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-            v_data.push(vd.to_vec());
+            let mut vb = Vec::with_capacity(l * self.model_dim);
+            vb.extend_from_slice(vd);
+            v_data.push(vb);
         }
 
         let mut gen_len = 0usize;
@@ -157,12 +164,11 @@ impl ArModel {
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
                 for i in 0..self.num_layers {
+                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V）
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    k_data[i].clear();
-                    k_data[i].extend_from_slice(kd);
+                    k_data[i].extend_from_slice(&kd[kd.len() - self.model_dim..]);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    v_data[i].clear();
-                    v_data[i].extend_from_slice(vd);
+                    v_data[i].extend_from_slice(&vd[vd.len() - self.model_dim..]);
                 }
             }
             idx += 1;
@@ -203,13 +209,20 @@ impl ArModel {
         ]))?;
         let mut tokens: Vec<i64> = Vec::new();
         let mut y: Vec<i64> = prompts.to_vec();
-        let mut k_data: Vec<Vec<f32>> = Vec::new();
-        let mut v_data: Vec<Vec<f32>> = Vec::new();
+        // KV cache（外部维护）：每层一个连续缓冲，初始为 prompt 阶段输出（l 行），
+        // 之后每步"增量追加"模型输出 KV 的最后一帧（模型输出 = [输入 KV; 新帧]，前缀与输入一致，
+        // 由 ar_parity 逐位对拍保证），避免每步整层写回 O(cur_len) 拷贝。
+        let mut k_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
+        let mut v_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
         for i in 0..self.num_layers {
             let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
-            k_data.push(kd.to_vec());
+            let mut kb = Vec::with_capacity(l * self.model_dim);
+            kb.extend_from_slice(kd);
+            k_data.push(kb);
             let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-            v_data.push(vd.to_vec());
+            let mut vb = Vec::with_capacity(l * self.model_dim);
+            vb.extend_from_slice(vd);
+            v_data.push(vb);
         }
         let mut gen_len = 0usize;
         let mut stop = false;
@@ -271,12 +284,11 @@ impl ArModel {
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
                 for i in 0..self.num_layers {
+                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V）
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    k_data[i].clear();
-                    k_data[i].extend_from_slice(kd);
+                    k_data[i].extend_from_slice(&kd[kd.len() - self.model_dim..]);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    v_data[i].clear();
-                    v_data[i].extend_from_slice(vd);
+                    v_data[i].extend_from_slice(&vd[vd.len() - self.model_dim..]);
                 }
             }
             idx += 1;
