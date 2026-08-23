@@ -23,12 +23,19 @@ async fn main() -> anyhow::Result<()> {
     } else {
         ("models/onnx", "models/onnx/sovits_decode.onnx")
     };
-    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst}");
+    // P0：KV 原生布局（AR_MODEL_NKV=1 时用 ar_step_nkv.onnx，prompt 保持 3D，Rust 边界转换）
+    let nkv = std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false);
+    let step_file = if nkv {
+        format!("{ar_dir}/ar_step_nkv.onnx")
+    } else {
+        format!("{ar_dir}/ar_step.onnx")
+    };
+    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst} nkv={nkv}");
     let mut ars = Vec::with_capacity(n_inst);
     for _ in 0..n_inst {
         ars.push(ArModel::new(
             &format!("{ar_dir}/ar_prompt.onnx"),
-            &format!("{ar_dir}/ar_step.onnx"),
+            &step_file,
             512, 16, 1024,
         )?);
     }

@@ -81,7 +81,12 @@ fn bench_all() {
     let f2: Vec<f32> = chunk_audio[chunk_offsets[1] as usize..chunk_offsets[1] as usize + chunk_lens[1] as usize].to_vec();
 
     // ---------- 模型（懒加载一次，供模块级与端到端复用） ----------
-    let mut ar = ArModel::new("models/onnx/ar_prompt.onnx", "models/onnx/ar_step.onnx", 512, 16, 1024).unwrap();
+    let ar_step_file = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
+        "models/onnx/ar_step_nkv.onnx"
+    } else {
+        "models/onnx/ar_step.onnx"
+    };
+    let mut ar = ArModel::new("models/onnx/ar_prompt.onnx", ar_step_file, 512, 16, 1024).unwrap();
     let mut dec = SoVitsDecoder::new("models/onnx/sovits_decode.onnx").unwrap();
     let mut refm = RefFeatureModel::new("models/onnx").unwrap();
     let tm = TextModel::load("models/g2pw", "models/jieba_export", "models/tokenizer/tokenizer.json", "models/onnx/bert_zh.onnx").unwrap();
@@ -200,8 +205,8 @@ fn bench_all() {
     {
         use std::sync::Arc;
         let mut pool_vec = Vec::with_capacity(2);
-        pool_vec.push(ArModel::new("models/onnx/ar_prompt.onnx", "models/onnx/ar_step.onnx", 512, 16, 1024).unwrap());
-        pool_vec.push(ArModel::new("models/onnx/ar_prompt.onnx", "models/onnx/ar_step.onnx", 512, 16, 1024).unwrap());
+        pool_vec.push(ArModel::new("models/onnx/ar_prompt.onnx", ar_step_file, 512, 16, 1024).unwrap());
+        pool_vec.push(ArModel::new("models/onnx/ar_prompt.onnx", ar_step_file, 512, 16, 1024).unwrap());
         let pool = Arc::new(gpt_sovits_rs::pool::ModelPool::new(pool_vec));
         let t0 = Instant::now();
         let h1 = std::thread::spawn({

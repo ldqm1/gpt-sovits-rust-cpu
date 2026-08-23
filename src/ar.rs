@@ -11,6 +11,13 @@ fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
     r.map_err(|_| anyhow::anyhow!("ort error"))
 }
 
+/// KV 布局：Ldh = 旧模型 [L,512]（每层线性）；HdhL = P0 原生布局（K=[H,Dh,L], V=[H,L,Dh]，适配 step_nkv）
+#[derive(Clone, Copy, PartialEq)]
+pub enum KvLayout {
+    Ldh,
+    HdhL,
+}
+
 pub struct ArModel {
     prompt: Session,
     step: Session,
@@ -18,6 +25,7 @@ pub struct ArModel {
     pub num_head: usize,
     pub model_dim: usize,
     pub eos: i64,
+    pub kv_layout: KvLayout,
 }
 
 pub struct ArOutput {
@@ -38,10 +46,100 @@ fn load_session(path: &str) -> Result<Session> {
 
 impl ArModel {
     pub fn new(prompt_path: &str, step_path: &str, model_dim: usize, num_head: usize, eos: i64) -> Result<Self> {
-        let prompt = load_session(prompt_path)?;
         let step = load_session(step_path)?;
         let num_layers = (step.inputs().len() - 2) / 2;
-        Ok(Self { prompt, step, num_layers, num_head, model_dim, eos })
+        let kv_layout = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false)
+            || step_path.contains("_nkv")
+        {
+            KvLayout::HdhL
+        } else {
+            KvLayout::Ldh
+        };
+        let prompt = load_session(prompt_path)?;
+        Ok(Self { prompt, step, num_layers, num_head, model_dim, eos, kv_layout })
+    }
+
+    /// 4D 模式下每层 KV 的 head_dim（K: H×Dh×L，V: H×L×Dh）
+    #[allow(dead_code)]
+    fn head_dim(&self) -> usize {
+        self.model_dim / self.num_head
+    }
+
+    /// 从 prompt 3D 输出（每层 [L,512]）初始化 KV 缓冲。
+    /// Ldh：直接平铺；HdhL：一次性 3D→4D 边界转换（K→[H,Dh,L]，V→[H,L,Dh]）。
+    /// 关联函数（不借 &self，避免与 session run 的 &mut 借用冲突）。
+    pub fn init_kv(num_head: usize, model_dim: usize, kv_layout: KvLayout, k3: &[f32], v3: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let d = model_dim;
+        let h = num_head;
+        let dh = model_dim / num_head;
+        match kv_layout {
+            KvLayout::Ldh => (k3.to_vec(), v3.to_vec()),
+            KvLayout::HdhL => {
+                let l = k3.len() / d;
+                let mut k4 = vec![0.0f32; h * dh * l]; // 连续 (H,Dh,L)：k4[h*dh*l + d*l + row]
+                let mut v4 = vec![0.0f32; h * l * dh]; // 连续 (H,L,Dh)：v4[h*l*dh + row*dh + d]
+                // K3[row][h*dh+d] -> K4[h][d][row]
+                for (li, row) in k3.chunks(d).enumerate() {
+                    for hh in 0..h {
+                        let base = hh * dh;
+                        for dd in 0..dh {
+                            k4[hh * (dh * l) + dd * l + li] = row[base + dd];
+                        }
+                    }
+                }
+                // V3[row][h*dh+d] -> V4[h][row][d]
+                for (li, row) in v3.chunks(d).enumerate() {
+                    for hh in 0..h {
+                        let base = hh * dh;
+                        for dd in 0..dh {
+                            v4[hh * (l * dh) + li * dh + dd] = row[base + dd];
+                        }
+                    }
+                }
+                (k4, v4)
+            }
+        }
+    }
+
+    /// 构造 feed 中的 KV 输入（零拷贝视图）。
+    /// Ldh: (1,cur_len,512)；HdhL: K(1,H,Dh,cur_len) + V(1,H,cur_len,Dh)
+    pub fn kv_feed<'a>(
+        num_head: usize,
+        model_dim: usize,
+        kv_layout: KvLayout,
+        kv: &'a [f32],
+        cur_len: usize,
+        is_v: bool,
+    ) -> Result<TensorRef<'a, f32>> {
+        let h = num_head;
+        let dh = model_dim / num_head;
+        match kv_layout {
+            KvLayout::Ldh => ort_ok(TensorRef::from_array_view(([1usize, cur_len, model_dim], kv))),
+            KvLayout::HdhL => {
+                if is_v {
+                    ort_ok(TensorRef::from_array_view(([1usize, h, cur_len, dh], kv)))
+                } else {
+                    ort_ok(TensorRef::from_array_view(([1usize, h, dh, cur_len], kv)))
+                }
+            }
+        }
+    }
+
+    /// 增量 append：取模型输出 KV 的最后一帧。
+    /// Ldh：输出 [.,cur_len+1,512] 取尾部 512（L 为最外层，flat 尾部追加正确）
+    /// HdhL：4D 布局下"新帧"插在每 (h,·) 块尾，flat 尾部追加会产生错误排列；
+    ///       模型输出即完整下一状态，整层替换（O(H·Dh·L) memcpy；增量块尾插入属 P1 preallocated KV）。
+    pub fn append_kv(num_head: usize, model_dim: usize, kv_layout: KvLayout, dst: &mut Vec<f32>, out: &[f32], cur_len: usize, is_v: bool) {
+        let _ = (cur_len, is_v);
+        match kv_layout {
+            KvLayout::Ldh => {
+                dst.extend_from_slice(&out[out.len() - model_dim..]);
+            }
+            KvLayout::HdhL => {
+                dst.clear();
+                dst.extend_from_slice(out);
+            }
+        }
     }
 
     /// 注意力 mask [1, heads, L, L] bool，True=屏蔽（与快照一致）
@@ -96,20 +194,18 @@ impl ArModel {
         let mut tokens: Vec<i64> = Vec::new();
         let mut y: Vec<i64> = prompts.to_vec();
 
-        // KV cache（外部维护）：每层一个连续缓冲，初始为 prompt 阶段输出（l 行），
+        // KV cache（外部维护）：每层一个连续缓冲，初始为 prompt 阶段输出（l 行/或 4D 布局），
         // 之后每步"增量追加"模型输出 KV 的最后一帧（模型输出 = [输入 KV; 新帧]，前缀与输入一致，
         // 由 ar_parity 逐位对拍保证），避免每步整层写回 O(cur_len) 拷贝。
+        // HdhL（P0）布局下 prompt 输出为 3D [L,512]，此处做一次 3D→4D 边界转换。
         let mut k_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
         let mut v_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
         for i in 0..self.num_layers {
             let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
-            let mut kb = Vec::with_capacity(l * self.model_dim);
-            kb.extend_from_slice(kd);
-            k_data.push(kb);
             let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-            let mut vb = Vec::with_capacity(l * self.model_dim);
-            vb.extend_from_slice(vd);
-            v_data.push(vb);
+            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd);
+            k_data.push(k);
+            v_data.push(v);
         }
 
         let mut gen_len = 0usize;
@@ -154,8 +250,8 @@ impl ArModel {
             feed.push(("pos".into(), pos_t.into()));
             for i in 0..self.num_layers {
                 // 零拷贝借用 k/v cache（避免每步 clone 整层 KV）
-                let kt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &k_data[i][..]))?;
-                let vt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &v_data[i][..]))?;
+                let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
+                let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
                 feed.push((kv_names[2 * i].clone(), kt.into()));
                 feed.push((kv_names[2 * i + 1].clone(), vt.into()));
             }
@@ -164,11 +260,11 @@ impl ArModel {
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
                 for i in 0..self.num_layers {
-                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V）
+                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V；HdhL 下 K scatter / V 连续）
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    k_data[i].extend_from_slice(&kd[kd.len() - self.model_dim..]);
+                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut k_data[i], kd, cur_len, false);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    v_data[i].extend_from_slice(&vd[vd.len() - self.model_dim..]);
+                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut v_data[i], vd, cur_len, true);
                 }
             }
             idx += 1;
@@ -209,20 +305,18 @@ impl ArModel {
         ]))?;
         let mut tokens: Vec<i64> = Vec::new();
         let mut y: Vec<i64> = prompts.to_vec();
-        // KV cache（外部维护）：每层一个连续缓冲，初始为 prompt 阶段输出（l 行），
+        // KV cache（外部维护）：每层一个连续缓冲，初始为 prompt 阶段输出（l 行/或 4D 布局），
         // 之后每步"增量追加"模型输出 KV 的最后一帧（模型输出 = [输入 KV; 新帧]，前缀与输入一致，
         // 由 ar_parity 逐位对拍保证），避免每步整层写回 O(cur_len) 拷贝。
+        // HdhL（P0）布局下 prompt 输出为 3D [L,512]，此处做一次 3D→4D 边界转换。
         let mut k_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
         let mut v_data: Vec<Vec<f32>> = Vec::with_capacity(self.num_layers);
         for i in 0..self.num_layers {
             let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
-            let mut kb = Vec::with_capacity(l * self.model_dim);
-            kb.extend_from_slice(kd);
-            k_data.push(kb);
             let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-            let mut vb = Vec::with_capacity(l * self.model_dim);
-            vb.extend_from_slice(vd);
-            v_data.push(vb);
+            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd);
+            k_data.push(k);
+            v_data.push(v);
         }
         let mut gen_len = 0usize;
         let mut stop = false;
@@ -274,8 +368,8 @@ impl ArModel {
             feed.push(("token".into(), token_t.into()));
             feed.push(("pos".into(), pos_t.into()));
             for i in 0..self.num_layers {
-                let kt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &k_data[i][..]))?;
-                let vt = TensorRef::from_array_view(([1usize, cur_len, self.model_dim], &v_data[i][..]))?;
+                let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
+                let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
                 feed.push((kv_names[2 * i].clone(), kt.into()));
                 feed.push((kv_names[2 * i + 1].clone(), vt.into()));
             }
@@ -284,11 +378,11 @@ impl ArModel {
                 let (_, d) = step_outputs[0].try_extract_tensor::<f32>()?;
                 cur_logits = d.to_vec();
                 for i in 0..self.num_layers {
-                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V）
+                    // 增量追加：仅取模型输出 KV 的最后一帧（新 token 的 K/V；HdhL 下 K scatter / V 连续）
                     let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-                    k_data[i].extend_from_slice(&kd[kd.len() - self.model_dim..]);
+                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut k_data[i], kd, cur_len, false);
                     let (_, vd) = step_outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-                    v_data[i].extend_from_slice(&vd[vd.len() - self.model_dim..]);
+                    Self::append_kv(self.num_head, self.model_dim, self.kv_layout, &mut v_data[i], vd, cur_len, true);
                 }
             }
             idx += 1;

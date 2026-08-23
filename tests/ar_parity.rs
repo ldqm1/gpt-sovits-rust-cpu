@@ -45,9 +45,14 @@ fn ar_generate_parity() {
     let p = prompts.len();
     let mask = ArModel::build_mask(n + m, p, 16); // n+m = 全部音素（prompt+text）
 
+    let step_file = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
+        "models/onnx/ar_step_nkv.onnx"
+    } else {
+        "models/onnx/ar_step.onnx"
+    };
     let mut ar = ArModel::new(
         "models/onnx/ar_prompt.onnx",
-        "models/onnx/ar_step.onnx",
+        step_file,
         512, 16, 1024,
     ).unwrap();
     let out = ar.generate(&phones, &bert, &prompts, &mask, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();

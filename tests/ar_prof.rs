@@ -48,10 +48,20 @@ fn ar_prof() -> anyhow::Result<()> {
     let l = phones.len() + p;
     let mask = gpt_sovits_rs::ar::ArModel::build_mask(phones.len(), p, 16);
 
+    let step_file = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
+        "models/onnx/ar_step_nkv.onnx"
+    } else {
+        "models/onnx/ar_step.onnx"
+    };
     let mut prompt_s = load_session("models/onnx/ar_prompt.onnx")?;
-    let mut step_s = load_step_session_profiled("models/onnx/ar_step.onnx")?;
+    let mut step_s = load_step_session_profiled(step_file)?;
     let num_layers = (step_s.inputs().len() - 2) / 2;
     let model_dim = 512usize;
+    let kv_layout = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false) {
+        gpt_sovits_rs::ar::KvLayout::HdhL
+    } else {
+        gpt_sovits_rs::ar::KvLayout::Ldh
+    };
     println!("num_layers={num_layers} l={l} p={p}");
 
     // prompt 阶段：初始 KV
@@ -64,9 +74,10 @@ fn ar_prof() -> anyhow::Result<()> {
     let mut v_data: Vec<Vec<f32>> = Vec::with_capacity(num_layers);
     for i in 0..num_layers {
         let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
-        k_data.push(kd.to_vec());
         let (_, vd) = outputs[1 + num_layers + i].try_extract_tensor::<f32>()?;
-        v_data.push(vd.to_vec());
+        let (k, v) = gpt_sovits_rs::ar::ArModel::init_kv(16, model_dim, kv_layout, kd, vd);
+        k_data.push(k);
+        v_data.push(v);
     }
     let mut cur_logits: Vec<f32> = { let (_, d) = outputs[0].try_extract_tensor::<f32>()?; d.to_vec() };
     let mut y: Vec<i64> = prompts.clone();
@@ -93,8 +104,8 @@ fn ar_prof() -> anyhow::Result<()> {
         feed.push(("token".into(), token_t.into()));
         feed.push(("pos".into(), pos_t.into()));
         for i in 0..num_layers {
-            let kt = TensorRef::from_array_view(([1usize, cur_len, model_dim], &k_data[i][..]))?;
-            let vt = TensorRef::from_array_view(([1usize, cur_len, model_dim], &v_data[i][..]))?;
+            let kt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &k_data[i], cur_len, false)?;
+            let vt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &v_data[i], cur_len, true)?;
             feed.push((kv_names[2 * i].clone(), kt.into()));
             feed.push((kv_names[2 * i + 1].clone(), vt.into()));
         }
@@ -105,9 +116,9 @@ fn ar_prof() -> anyhow::Result<()> {
         cur_logits = d.to_vec();
         for i in 0..num_layers {
             let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-            k_data[i].extend_from_slice(&kd[kd.len() - model_dim..]);
+            gpt_sovits_rs::ar::ArModel::append_kv(16, model_dim, kv_layout, &mut k_data[i], kd, cur_len, false);
             let (_, vd) = step_outputs[1 + num_layers + i].try_extract_tensor::<f32>()?;
-            v_data[i].extend_from_slice(&vd[vd.len() - model_dim..]);
+            gpt_sovits_rs::ar::ArModel::append_kv(16, model_dim, kv_layout, &mut v_data[i], vd, cur_len, true);
         }
         let t4 = Instant::now();
         y.push(token);
@@ -132,8 +143,8 @@ fn ar_prof() -> anyhow::Result<()> {
         feed.push(("token".into(), token_t.into()));
         feed.push(("pos".into(), pos_t.into()));
         for i in 0..num_layers {
-            let kt = TensorRef::from_array_view(([1usize, cur_len, model_dim], &k_data[i][..]))?;
-            let vt = TensorRef::from_array_view(([1usize, cur_len, model_dim], &v_data[i][..]))?;
+            let kt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &k_data[i], cur_len, false)?;
+            let vt = gpt_sovits_rs::ar::ArModel::kv_feed(16, model_dim, kv_layout, &v_data[i], cur_len, true)?;
             feed.push((kv_names[2 * i].clone(), kt.into()));
             feed.push((kv_names[2 * i + 1].clone(), vt.into()));
         }
@@ -144,9 +155,9 @@ fn ar_prof() -> anyhow::Result<()> {
         cur_logits = d.to_vec();
         for i in 0..num_layers {
             let (_, kd) = step_outputs[1 + i].try_extract_tensor::<f32>()?;
-            k_data[i].extend_from_slice(&kd[kd.len() - model_dim..]);
+            gpt_sovits_rs::ar::ArModel::append_kv(16, model_dim, kv_layout, &mut k_data[i], kd, cur_len, false);
             let (_, vd) = step_outputs[1 + num_layers + i].try_extract_tensor::<f32>()?;
-            v_data[i].extend_from_slice(&vd[vd.len() - model_dim..]);
+            gpt_sovits_rs::ar::ArModel::append_kv(16, model_dim, kv_layout, &mut v_data[i], vd, cur_len, true);
         }
         let t4 = Instant::now();
         y.push(token);
