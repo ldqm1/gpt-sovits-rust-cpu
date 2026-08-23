@@ -1,79 +1,79 @@
 @echo off
 chcp 65001 >nul
 REM ============================================================
-REM  GPT-SoVITS-RS 服务端启动脚本（项目根版）
-REM  用途：用 release 分发包里的程序（exe + onnxruntime.dll），
-REM        模型直接使用本工作区的 models/（已含全部模型）。
+REM  GPT-SoVITS-RS 启动脚本（GPT-sovitis 根版）
+REM  用途：用 release 分发包的程序 + onnxruntime.dll 启动服务，
+REM        模型通过 --models-dir 直接指向工作区 gpt-sovits-rs\models
+REM        （release 只含开源模型，用户私有 GPT/SoVITS 模型从工作区加载，
+REM          无需复制、无需软链接）。
 REM  用法：双击本文件，或命令行运行 start_server.bat
 REM ============================================================
 
 REM ---------- 定位目录 ----------
-REM 本脚本所在目录 = 项目根（gpt-sovits-rs）
-set "ROOT=%~dp0"
-cd /d "%ROOT%"
+set "BASE=%~dp0"
+set "RELEASE=%BASE%dist\gpt_sovits_rs_release"
+set "MODELS=%BASE%gpt-sovits-rs\models"
+cd /d "%BASE%"
 
-REM ---------- release 包位置（默认 dist\gpt_sovits_rs_release，可改） ----------
-set "RELEASE_DIR=%ROOT%..\dist\gpt_sovits_rs_release"
-if not exist "%RELEASE_DIR%\gpt_sovits_rs.exe" (
-    echo [错误] 未找到 release 程序：%RELEASE_DIR%\gpt_sovits_rs.exe
-    echo        请先构建并打包，或修改本脚本中的 RELEASE_DIR。
+REM ---------- 检查 release 程序 ----------
+if not exist "%RELEASE%\gpt_sovits_rs.exe" (
+    echo [错误] 未找到 release 程序：%RELEASE%\gpt_sovits_rs.exe
+    echo        请先运行 gpt-sovits-rs\scripts\make_release.ps1 打包。
+    pause & exit /b 1
+)
+if not exist "%RELEASE%\onnxruntime.dll" (
+    echo [错误] 未找到 %RELEASE%\onnxruntime.dll
     pause & exit /b 1
 )
 
-REM ---------- 模型检查（用工作区 models/） ----------
-if not exist "%ROOT%models\onnx\ar_prompt.onnx" (
-    echo [错误] 缺少模型：%ROOT%models\onnx\ar_prompt.onnx
-    echo        请把 GPT/SoVITS 模型放入 models\onnx\ 下。
+REM ---------- 检查工作区模型（用户私有） ----------
+set "ONNX=%MODELS%\onnx"
+if not exist "%ONNX%\ar_prompt.onnx" (
+    echo [错误] 缺少 %ONNX%\ar_prompt.onnx
     pause & exit /b 1
 )
-if not exist "%ROOT%models\onnx\sovits_decode.onnx" (
-    echo [错误] 缺少模型：%ROOT%models\onnx\sovits_decode.onnx
+if not exist "%ONNX%\sovits_decode.onnx" (
+    echo [错误] 缺少 %ONNX%\sovits_decode.onnx
     pause & exit /b 1
 )
-
-REM ---------- ONNX Runtime DLL（用 release 包里的） ----------
-set "ORT_DYLIB_PATH=%RELEASE_DIR%\onnxruntime.dll"
-if not exist "%ORT_DYLIB_PATH%" (
-    echo [错误] 未找到 %ORT_DYLIB_PATH%
-    pause & exit /b 1
+if not exist "%ONNX%\bert_zh.onnx" (
+    echo [提示] 工作区缺 bert_zh.onnx，将回退 Python 文本前端（不推荐）
 )
 
-REM ---------- 线程配置（按你的 CPU 核数） ----------
+REM ---------- ONNX Runtime DLL（release 自带） ----------
+set "ORT_DYLIB_PATH=%RELEASE%\onnxruntime.dll"
+
+REM ---------- 线程配置 ----------
 set AR_THREADS=8
 set SOVITS_THREADS=4
 set RAYON_NUM_THREADS=4
 
-REM ---------- 模型选择（三态，默认 P3 最优） ----------
-REM 注释掉下面这行则用原始 ar_step.onnx（慢约 60%）
+REM ---------- 模型选择（P3 最优，可注释） ----------
 set AR_MODEL_P3=1
 REM set AR_MODEL_NKV=1
 
-REM ---------- 并发实例数（1~4，每实例 ~4GB 内存） ----------
+REM ---------- 并发 / 流式 ----------
 set TTS_INSTANCES=1
-
-REM ---------- 流式预缓冲（毫秒）：越小首音频越快，<1000 可能卡顿 ----------
 set PREBUFFER_MS=1000
-
-REM ---------- 版本：v2ProPlus（默认）/ v2 ----------
 set VERSION=v2ProPlus
 
 echo.
 echo ============================================
-echo  GPT-SoVITS-RS 启动中
-echo  工作区: %ROOT%
-echo  Release: %RELEASE_DIR%
-echo  版本: %VERSION%   P3: %AR_MODEL_P3%   AR线程: %AR_THREADS%   SoVITS线程: %SOVITS_THREADS%
+echo  GPT-SoVITS-RS 启动
+echo  Release : %RELEASE%
+echo  模型目录: %MODELS%  （--models-dir）
+echo  版本    : %VERSION%   P3: %AR_MODEL_P3%
 echo ============================================
 echo.
 
-REM 在项目根运行：模型自动用工作区 models/，dll 用 release 的
-"%RELEASE_DIR%\gpt_sovits_rs.exe" %VERSION%
+REM 在 release 目录运行（exe 同目录找 onnxruntime.dll）；模型用 --models-dir
+cd /d "%RELEASE%"
+"%RELEASE%\gpt_sovits_rs.exe" %VERSION% --models-dir "%MODELS%"
 
 if errorlevel 1 (
     echo.
     echo [错误] 启动失败。请检查：
-    echo   1. models\onnx\ 下模型是否齐全
-    echo   2. RELEASE_DIR 是否指向 release 包
-    echo   3. 内存是否充足（约需 4GB/实例）
+    echo   1. 工作区模型是否齐全（见上方检查）
+    echo   2. 内存是否充足（约需 4GB/实例）
     pause
 )

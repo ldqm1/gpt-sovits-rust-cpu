@@ -1,5 +1,8 @@
 //! GPT-SoVITS v2/v2ProPlus 仅推理服务（Rust + ONNX Runtime）
-//! 用法: gpt_sovits_rs.exe [v2|v2ProPlus]
+//! 用法:
+//!   gpt_sovits_rs.exe [v2|v2ProPlus] [--models-dir <dir>]
+//!   --models-dir: 模型根目录（默认 "models"，即工作区布局）。release 包可用它指向外部模型目录，
+//!                 例如: gpt_sovits_rs.exe v2ProPlus --models-dir E:\path\to\models
 //! 并发推理靠模型会话池（TTS_INSTANCES 控制实例数，默认 2，范围 1..=4）
 use std::sync::{Arc, Mutex};
 
@@ -12,16 +15,40 @@ use gpt_sovits_rs::sovits::SoVitsDecoder;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
-    let version = std::env::args().nth(1).unwrap_or_else(|| "v2ProPlus".to_string());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 解析 [version] 与 --models-dir <dir>
+    let mut version = "v2ProPlus".to_string();
+    let mut models_dir = "models".to_string();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--models-dir" | "-m" => {
+                i += 1;
+                if i < args.len() {
+                    models_dir = args[i].trim_end_matches(['/', '\\']).to_string();
+                }
+            }
+            s if s.starts_with("--models-dir=") => {
+                models_dir = s.trim_start_matches("--models-dir=").trim_end_matches(['/', '\\']).to_string();
+            }
+            s if !s.starts_with("--") => {
+                version = s.to_string();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let onnx_dir = format!("{models_dir}/onnx");
+    let onnx_v2_dir = format!("{models_dir}/onnx_v2");
     let n_inst: usize = std::env::var("TTS_INSTANCES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2)
         .clamp(1, 4);
     let (ar_dir, sovits_file) = if version == "v2" {
-        ("models/onnx_v2", "models/onnx/sovits_decode_v2.onnx")
+        (onnx_v2_dir.clone(), format!("{onnx_dir}/sovits_decode_v2.onnx"))
     } else {
-        ("models/onnx", "models/onnx/sovits_decode.onnx")
+        (onnx_dir.clone(), format!("{onnx_dir}/sovits_decode.onnx"))
     };
     // P0：KV 原生布局（AR_MODEL_NKV=1 时用 ar_step_nkv.onnx，prompt 保持 3D，Rust 边界转换）
     // P3：fused attention（AR_MODEL_P3=1 时用 ar_step_p3.onnx，固定 MAXL KV + custom op）
@@ -34,7 +61,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         format!("{ar_dir}/ar_step.onnx")
     };
-    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst} nkv={nkv} p3={p3}");
+    println!("loading version={version} models_dir={models_dir} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst} nkv={nkv} p3={p3}");
     let mut ars = Vec::with_capacity(n_inst);
     for _ in 0..n_inst {
         ars.push(ArModel::new(
@@ -46,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
     let ar = Arc::new(ModelPool::new(ars));
     let mut sovs = Vec::with_capacity(n_inst);
     for _ in 0..n_inst {
-        sovs.push(SoVitsDecoder::new(sovits_file)?);
+        sovs.push(SoVitsDecoder::new(&sovits_file)?);
     }
     let sovits = Arc::new(ModelPool::new(sovs));
     // P5：启动预热 —— ORT 首次 run 会做图优化/arena/kernel 选择（实测首段 SoVITS 3184→~1400ms，
@@ -63,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     // Rust 参考特征模型（hubert+extract_latent+eres2net ONNX；仅 v2ProPlus）
     let ref_model = if version == "v2ProPlus" {
         Some(Arc::new(Mutex::new(
-            gpt_sovits_rs::ref_feat::RefFeatureModel::new("models/onnx")?,
+            gpt_sovits_rs::ref_feat::RefFeatureModel::new(&onnx_dir)?,
         )))
     } else {
         None
@@ -71,10 +98,10 @@ async fn main() -> anyhow::Result<()> {
     // Rust 文本特征模型（BERT ONNX + jieba + G2PW）
     let text_model: Option<Arc<gpt_sovits_rs::text_model::TextModel>> = if version.contains("v2ProPlus") || version.contains("v2pro") {
         match gpt_sovits_rs::text_model::TextModel::load(
-            "models/g2pw",
-            "models/jieba_export",
-            "models/tokenizer/tokenizer.json",
-            "models/onnx/bert_zh.onnx",
+            &format!("{models_dir}/g2pw"),
+            &format!("{models_dir}/jieba_export"),
+            &format!("{models_dir}/tokenizer/tokenizer.json"),
+            &format!("{onnx_dir}/bert_zh.onnx"),
         ) {
             Ok(tm) => Some(Arc::new(tm)),
             Err(e) => { println!("text model load fail: {e}"); None }
@@ -87,7 +114,7 @@ async fn main() -> anyhow::Result<()> {
         sovits,
         ref_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         prompt_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        model_dir: String::new(),
+        model_dir: models_dir.clone(),
         version: version.clone(),
         ref_model,
         text_model,
