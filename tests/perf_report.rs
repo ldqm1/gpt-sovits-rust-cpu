@@ -222,13 +222,20 @@ fn perf_report() {
     // 线程A：AR streaming；线程B：SoVITS 逐块（与生产 run_tts_streaming_handler 一致）
     let (tok_tx, tok_rx) = mpsc::sync_channel::<(Vec<i64>, bool)>(8);
     let stream_start = Instant::now();
+    // 记录每 chunk 的 AR 发送时刻（相对 stream_start）
+    let ar_send_times: std::sync::Arc<std::sync::Mutex<Vec<f64>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ar_send_times2 = ar_send_times.clone();
     let ar_th = {
         let mut ar = ar;
         std::thread::spawn(move || {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
             ar.generate_streaming(
                 &phones, &bert, &prompts, &mask, Some(5), 1.0, 1.0, 1.35, 50 * 54, STREAM_CHUNK,
-                |ct, is_final| { tok_tx.send((ct.to_vec(), is_final)).map_err(|_| anyhow::anyhow!("closed"))?; Ok(()) },
+                |ct, is_final| {
+                    ar_send_times2.lock().unwrap().push(stream_start.elapsed().as_secs_f64() * 1000.0);
+                    tok_tx.send((ct.to_vec(), is_final)).map_err(|_| anyhow::anyhow!("closed"))?;
+                    Ok(())
+                },
                 &mut rng,
             ).unwrap();
         })
@@ -242,6 +249,7 @@ fn perf_report() {
         let mut chunk_cnt = 0usize;
         let mut first_audio_ms: Option<f64> = None;
         let mut chunk_times: Vec<f64> = Vec::new();
+        let mut chunk_done: Vec<f64> = Vec::new();
         let mut all_audio: Vec<f32> = Vec::new();
         while let Ok((ct, is_final)) = tok_rx.recv() {
             let chunk_t0 = Instant::now();
@@ -264,6 +272,7 @@ fn perf_report() {
             };
             let chunk_el = chunk_t0.elapsed().as_secs_f64() * 1000.0;
             chunk_times.push(chunk_el);
+            chunk_done.push(stream_start.elapsed().as_secs_f64() * 1000.0);
             let audio_chunk = if is_first && !is_final {
                 audio[..audio.len() - OVERLAP * UP_RATE].to_vec()
             } else if !is_first && !is_final {
@@ -285,18 +294,37 @@ fn perf_report() {
             last_audio = Some(audio);
             is_first = false;
         }
-        (all_audio, first_audio_ms, chunk_times)
+        (all_audio, first_audio_ms, chunk_times, chunk_done)
     });
     let _ = ar_th.join();
-    let (audio_stream, first_audio_ms, chunk_times) = sov_th.join().unwrap();
+    let (audio_stream, first_audio_ms, chunk_times, chunk_done) = sov_th.join().unwrap();
+    let ar_send = ar_send_times.lock().unwrap().clone();
     let stream_wall = stream_start.elapsed().as_secs_f64() * 1000.0;
     let dur_stream = audio_stream.len() as f64 / 32000.0;
     println!("流式墙钟 = {stream_wall:.1} ms（首音频 {:.1} ms）", first_audio_ms.unwrap_or(0.0));
-    println!("chunk 数 = {}, 各 chunk SoVITS 解码耗时 = {:?}", chunk_times.len(), chunk_times.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>());
+    println!("chunk 数 = {}", chunk_times.len());
+    println!("== 逐 chunk 实时性分析（chunk=24 token → 播放预算 {STREAM_CHUNK}*1280/32000 = {} ms） ==", STREAM_CHUNK * UP_RATE as usize * 1000 / 32000);
+    println!("  #  | AR到达ms | SoVITS完成ms | SoVITS耗时ms | 块间间隔ms | 预算{}ms 覆盖?", STREAM_CHUNK * UP_RATE as usize * 1000 / 32000);
+    for i in 0..chunk_times.len() {
+        let at = ar_send.get(i).copied().unwrap_or(0.0);
+        let done = chunk_done[i];
+        let el = chunk_times[i];
+        let gap = if i == 0 { done } else { done - chunk_done[i - 1] };
+        let budget = (STREAM_CHUNK as f64 * UP_RATE as f64) / 32000.0 * 1000.0;
+        let cover = if gap <= budget { "✓" } else { "✗" };
+        println!("  {i:2} | {at:9.0} | {done:11.0} | {el:8.0} | {gap:8.0} | {cover}");
+    }
+    let budget = (STREAM_CHUNK as f64 * UP_RATE as f64) / 32000.0 * 1000.0;
+    let avg_gap = if chunk_times.len() > 1 { (chunk_done[chunk_times.len() - 1] - chunk_done[0]) / (chunk_times.len() - 1) as f64 } else { 0.0 };
+    println!("平均块间间隔 {avg_gap:.0} ms vs 预算 {budget:.0} ms → 生成速率 {} 播放速率", if avg_gap <= budget { "≥" } else { "<" });
     println!("流式成品 {dur_stream:.2}s 音频");
     writeln!(csv, "stream,stream_wall,{stream_wall:.1},ar_stream+chunk_decode").unwrap();
     writeln!(csv, "stream,first_audio_ms,{:.1},chunk={STREAM_CHUNK}", first_audio_ms.unwrap_or(0.0)).unwrap();
-    writeln!(csv, "stream,chunks,{},\"times={:?}\"", chunk_times.len(), chunk_times.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(",")).unwrap();
+    writeln!(csv, "stream,chunks,{},\"times={}\"", chunk_times.len(), chunk_times.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(",")).unwrap();
+    let avg_gap_csv = if chunk_times.len() > 1 { (chunk_done[chunk_times.len() - 1] - chunk_done[0]) / (chunk_times.len() - 1) as f64 } else { 0.0 };
+    let budget = (STREAM_CHUNK as f64 * UP_RATE as f64) / 32000.0 * 1000.0;
+    writeln!(csv, "stream,avg_chunk_interval,{avg_gap_csv:.1},budget={budget:.0}").unwrap();
+    writeln!(csv, "stream,realtime_cover,{},\"avg_gap<=budget\"", if avg_gap_csv <= budget { "yes" } else { "no" }).unwrap();
     writeln!(csv, "stream,audio_seconds,{dur_stream:.3},32k_mono").unwrap();
     let maxx = audio_stream.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
     let pcm: Vec<i16> = audio_stream.iter().map(|&v| (v / maxx.max(1.0) * 32768.0) as i16).collect();
