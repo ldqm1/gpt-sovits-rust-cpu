@@ -24,13 +24,17 @@ async fn main() -> anyhow::Result<()> {
         ("models/onnx", "models/onnx/sovits_decode.onnx")
     };
     // P0：KV 原生布局（AR_MODEL_NKV=1 时用 ar_step_nkv.onnx，prompt 保持 3D，Rust 边界转换）
+    // P3：fused attention（AR_MODEL_P3=1 时用 ar_step_p3.onnx，固定 MAXL KV + custom op）
     let nkv = std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false);
-    let step_file = if nkv {
+    let p3 = std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false);
+    let step_file = if p3 {
+        format!("{ar_dir}/ar_step_p3.onnx")
+    } else if nkv {
         format!("{ar_dir}/ar_step_nkv.onnx")
     } else {
         format!("{ar_dir}/ar_step.onnx")
     };
-    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst} nkv={nkv}");
+    println!("loading version={version} ar_dir={ar_dir} sovits={sovits_file} instances={n_inst} nkv={nkv} p3={p3}");
     let mut ars = Vec::with_capacity(n_inst);
     for _ in 0..n_inst {
         ars.push(ArModel::new(
@@ -47,19 +51,13 @@ async fn main() -> anyhow::Result<()> {
     let sovits = Arc::new(ModelPool::new(sovs));
     // P5：启动预热 —— ORT 首次 run 会做图优化/arena/kernel 选择（实测首段 SoVITS 3184→~1400ms，
     // AR 首段 1201→~400ms），把一次性初始化移到启动阶段，避免第一个请求被拖慢。
+    // 注意：main 已在 tokio runtime 内，不能用 block_on(acquire)，用同步 for_each_sync。
     {
         let t0 = std::time::Instant::now();
-        let rt = tokio::runtime::Handle::current();
         let mut n_ar = 0usize;
         let mut n_sov = 0usize;
-        for _ in 0..n_inst {
-            let mut g = rt.block_on(ar.acquire());
-            if g.get_mut().warmup().is_ok() { n_ar += 1; }
-        }
-        for _ in 0..n_inst {
-            let mut g = rt.block_on(sovits.acquire());
-            if g.get_mut().warmup().is_ok() { n_sov += 1; }
-        }
+        ar.for_each_sync(|m| { if m.warmup().is_ok() { n_ar += 1; } });
+        sovits.for_each_sync(|m| { if m.warmup().is_ok() { n_sov += 1; } });
         println!("warmup done: ar={n_ar} sovits={n_sov} in {:.1}s", t0.elapsed().as_secs_f64());
     }
     // Rust 参考特征模型（hubert+extract_latent+eres2net ONNX；仅 v2ProPlus）

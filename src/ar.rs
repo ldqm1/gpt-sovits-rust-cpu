@@ -8,7 +8,7 @@ use ort::session::Session as _Session;
 use ort::value::{Tensor, TensorRef};
 
 fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
-    r.map_err(|_| anyhow::anyhow!("ort error"))
+    r.map_err(|e| anyhow::anyhow!("ort error: {e:?}"))
 }
 
 /// KV 布局：Ldh = 旧模型 [L,512]（每层线性）；HdhL = P0 原生布局（K=[H,Dh,L], V=[H,L,Dh]，适配 step_nkv）

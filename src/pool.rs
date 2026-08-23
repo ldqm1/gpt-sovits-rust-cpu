@@ -39,6 +39,15 @@ impl<T> ModelPool<T> {
         assert_eq!(new_items.len(), self.capacity, "pool swap must keep capacity");
         *self.items.lock().unwrap() = new_items;
     }
+
+    /// 同步访问池内所有实例（不经过 async acquire）——用于启动预热等一次性初始化。
+    /// 池此时应处于空闲态（服务未开始接请求），直接逐个取出、调用 f、放回。
+    pub fn for_each_sync(&self, mut f: impl FnMut(&mut T)) {
+        let mut items = self.items.lock().unwrap();
+        for it in items.iter_mut() {
+            f(it);
+        }
+    }
 }
 
 pub struct PoolGuard<T> {

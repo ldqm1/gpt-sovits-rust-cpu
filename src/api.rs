@@ -500,6 +500,7 @@ async fn text_feature_rust_first(
     lang: &str,
     version: &str,
 ) -> Result<(Vec<i64>, Vec<f32>)> {
+    eprintln!("[DBG] text_feature_rust_first: text_model={} lang={:?} version={:?}", state.text_model.is_some(), lang, version);
     if let Some(tm) = &state.text_model {
         if lang.contains("zh") {
             let tm = tm.clone();
