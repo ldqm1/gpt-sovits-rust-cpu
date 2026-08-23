@@ -15,6 +15,7 @@ pub mod tokenizer;
 pub mod text_norm;
 pub mod norm_re;
 pub mod jieba;
+pub mod fused_attn;
 pub mod g2pw;
 pub mod tone_sandhi;
 pub mod text_proc;

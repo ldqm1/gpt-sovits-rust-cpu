@@ -12,10 +12,12 @@ fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
 }
 
 /// KV 布局：Ldh = 旧模型 [L,512]（每层线性）；HdhL = P0 原生布局（K=[H,Dh,L], V=[H,L,Dh]，适配 step_nkv）
+/// HLDh = P3 fixed [H,MAXL,Dh]（K/V 同布局，position write + custom op FusedAttn）
 #[derive(Clone, Copy, PartialEq)]
 pub enum KvLayout {
     Ldh,
     HdhL,
+    HLDh,
 }
 
 pub struct ArModel {
@@ -26,6 +28,7 @@ pub struct ArModel {
     pub model_dim: usize,
     pub eos: i64,
     pub kv_layout: KvLayout,
+    pub max_len: usize,
 }
 
 pub struct ArOutput {
@@ -46,17 +49,37 @@ fn load_session(path: &str) -> Result<Session> {
 
 impl ArModel {
     pub fn new(prompt_path: &str, step_path: &str, model_dim: usize, num_head: usize, eos: i64) -> Result<Self> {
-        let step = load_session(step_path)?;
-        let num_layers = (step.inputs().len() - 2) / 2;
-        let kv_layout = if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false)
+        let p3 = std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false)
+            || step_path.contains("_p3");
+        let kv_layout = if p3 {
+            KvLayout::HLDh
+        } else if std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false)
             || step_path.contains("_nkv")
         {
             KvLayout::HdhL
         } else {
             KvLayout::Ldh
         };
+        let step = if p3 {
+            let mut b = ort_ok(Session::builder())?;
+            let threads: String = std::env::var("AR_THREADS").unwrap_or("6".to_string());
+            let b = ort_ok(b.with_config_entry("session.intra_op.num_threads", &threads))?;
+            let b = ort_ok(b.with_operators(
+                ort::operator::OperatorDomain::new("gpt_sovits.fused")?
+                    .add(crate::fused_attn::FusedAttnOp)?,
+            ))?;
+            let mut b = ort_ok(b.with_execution_providers([CPU::default().build()]))?;
+            ort_ok(b.commit_from_file(step_path))?
+        } else {
+            load_session(step_path)?
+        };
+        let num_layers = if p3 {
+            (step.inputs().len() - 3) / 2
+        } else {
+            (step.inputs().len() - 2) / 2
+        };
         let prompt = load_session(prompt_path)?;
-        Ok(Self { prompt, step, num_layers, num_head, model_dim, eos, kv_layout })
+        Ok(Self { prompt, step, num_layers, num_head, model_dim, eos, kv_layout, max_len: 2048 })
     }
 
     /// 4D 模式下每层 KV 的 head_dim（K: H×Dh×L，V: H×L×Dh）
@@ -66,14 +89,30 @@ impl ArModel {
     }
 
     /// 从 prompt 3D 输出（每层 [L,512]）初始化 KV 缓冲。
-    /// Ldh：直接平铺；HdhL：一次性 3D→4D 边界转换（K→[H,Dh,L]，V→[H,L,Dh]）。
+    /// Ldh：直接平铺；HdhL：一次性 3D→4D 边界转换（K→[H,Dh,L]，V→[H,L,Dh]）；
+    /// HLDh（P3）：写入固定 [H,MAXL,Dh]，prompt KV 放前 l 列，后续 position write。
     /// 关联函数（不借 &self，避免与 session run 的 &mut 借用冲突）。
-    pub fn init_kv(num_head: usize, model_dim: usize, kv_layout: KvLayout, k3: &[f32], v3: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    pub fn init_kv(num_head: usize, model_dim: usize, kv_layout: KvLayout, k3: &[f32], v3: &[f32], max_len: usize) -> (Vec<f32>, Vec<f32>) {
         let d = model_dim;
         let h = num_head;
         let dh = model_dim / num_head;
         match kv_layout {
             KvLayout::Ldh => (k3.to_vec(), v3.to_vec()),
+            KvLayout::HLDh => {
+                let l = k3.len() / d;
+                let mut k4 = vec![0.0f32; h * max_len * dh]; // [H,MAXL,Dh]
+                let mut v4 = vec![0.0f32; h * max_len * dh];
+                for (li, row) in k3.chunks(d).enumerate() {
+                    for hh in 0..h {
+                        let base = hh * dh;
+                        for dd in 0..dh {
+                            k4[hh * (max_len * dh) + li * dh + dd] = row[base + dd];
+                            v4[hh * (max_len * dh) + li * dh + dd] = row[base + dd];
+                        }
+                    }
+                }
+                (k4, v4)
+            }
             KvLayout::HdhL => {
                 let l = k3.len() / d;
                 // P1.1：预分配最大行数（l + AR 上限 1500 + 余量），避免每步整层替换时 Vec realloc 拷贝
@@ -119,6 +158,7 @@ impl ArModel {
         let dh = model_dim / num_head;
         match kv_layout {
             KvLayout::Ldh => ort_ok(TensorRef::from_array_view(([1usize, cur_len, model_dim], kv))),
+            KvLayout::HLDh => ort_ok(TensorRef::from_array_view(([1usize, h, cur_len, dh], kv))),
             KvLayout::HdhL => {
                 if is_v {
                     ort_ok(TensorRef::from_array_view(([1usize, h, cur_len, dh], kv)))
@@ -138,6 +178,15 @@ impl ArModel {
         match kv_layout {
             KvLayout::Ldh => {
                 dst.extend_from_slice(&out[out.len() - model_dim..]);
+            }
+            KvLayout::HLDh => {
+                // out = 帧 (1,H,1,Dh)（h 外 d 内）；position write 到 [H,MAXL,Dh] 的 cur_len 列（每 head 128B 顺序写）
+                let dh = model_dim / num_head;
+                let maxl = dst.len() / num_head / dh;
+                for hh in 0..num_head {
+                    let base = hh * (maxl * dh) + cur_len * dh;
+                    dst[base..base + dh].copy_from_slice(&out[hh * dh..hh * dh + dh]);
+                }
             }
             KvLayout::HdhL => {
                 dst.clear();
@@ -207,7 +256,7 @@ impl ArModel {
         for i in 0..self.num_layers {
             let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
             let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd);
+            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd, self.max_len);
             k_data.push(k);
             v_data.push(v);
         }
@@ -252,12 +301,24 @@ impl ArModel {
             let mut feed: Vec<(String, SessionInputValue)> = Vec::with_capacity(2 + 2 * self.num_layers);
             feed.push(("token".into(), token_t.into()));
             feed.push(("pos".into(), pos_t.into()));
-            for i in 0..self.num_layers {
-                // 零拷贝借用 k/v cache（避免每步 clone 整层 KV）
-                let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
-                let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
-                feed.push((kv_names[2 * i].clone(), kt.into()));
-                feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+            if self.kv_layout == KvLayout::HLDh {
+                // P3：固定 MAXL 视图（zero-copy 整 buffer）+ cur_len 输入（kernel 只读前缀）
+                for i in 0..self.num_layers {
+                    let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], self.max_len, false)?;
+                    let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], self.max_len, true)?;
+                    feed.push((kv_names[2 * i].clone(), kt.into()));
+                    feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+                }
+                let cl_t = Tensor::from_array(Array::from_shape_vec((1usize,), vec![cur_len as i64])?)?;
+                feed.push(("cur_len".into(), cl_t.into()));
+            } else {
+                for i in 0..self.num_layers {
+                    // 零拷贝借用 k/v cache（避免每步 clone 整层 KV）
+                    let kt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &k_data[i], cur_len, false)?;
+                    let vt = Self::kv_feed(self.num_head, self.model_dim, self.kv_layout, &v_data[i], cur_len, true)?;
+                    feed.push((kv_names[2 * i].clone(), kt.into()));
+                    feed.push((kv_names[2 * i + 1].clone(), vt.into()));
+                }
             }
             {
                 let step_outputs = ort_ok(self.step.run(feed))?;
@@ -335,7 +396,7 @@ impl ArModel {
         for i in 0..self.num_layers {
             let (_, kd) = outputs[1 + i].try_extract_tensor::<f32>()?;
             let (_, vd) = outputs[1 + self.num_layers + i].try_extract_tensor::<f32>()?;
-            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd);
+            let (k, v) = Self::init_kv(self.num_head, self.model_dim, self.kv_layout, kd, vd, self.max_len);
             k_data.push(k);
             v_data.push(v);
         }
