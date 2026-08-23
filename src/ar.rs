@@ -278,9 +278,13 @@ impl ArModel {
         // 预构造 KV 输入名（避免每步每层 format! 分配）；采样 scratch 跨步复用缓冲
         let kv_names: Vec<String> = (0..self.num_layers).flat_map(|i| [format!("in_k_{i}"), format!("in_v_{i}")]).collect();
         let mut sc = SampleScratch::default();
+        // 最小长度保护（AR_MIN_LEN 未设置或 0 时关闭，行为与 Python 参考一致）：
+        // gen_len 不足 min_len 时屏蔽 EOS 列，禁止早停 → 杜绝缺字。
+        let min_len: usize = std::env::var("AR_MIN_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         loop {
-            // 1. 采样（与 Python infer_panel_naive 一致：idx<11 时去掉 EOS 列，禁止早停）
-            let truncated = idx < 11;
+            // 1. 采样（与 Python infer_panel_naive 一致：idx<11 时去掉 EOS 列，禁止早停；
+            //    扩展：gen_len < min_len 时同样禁 EOS，保证完整读出文本）
+            let truncated = idx < 11 || (min_len > 0 && gen_len < min_len);
             let probs = logits_to_probs_scratch(&cur_logits, &y, top_k, top_p, temperature, repetition_penalty, truncated, &mut sc);
             let token = gumbel_sample(&probs, rng);
             logits_all.push(cur_logits);
@@ -427,8 +431,10 @@ impl ArModel {
         // 预构造 KV 输入名；采样 scratch 跨步复用
         let kv_names: Vec<String> = (0..self.num_layers).flat_map(|i| [format!("in_k_{i}"), format!("in_v_{i}")]).collect();
         let mut sc = SampleScratch::default();
+        // 最小长度保护（同 generate）
+        let min_len: usize = std::env::var("AR_MIN_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         loop {
-            let truncated = idx < 11;
+            let truncated = idx < 11 || (min_len > 0 && gen_len < min_len);
             let probs = logits_to_probs_scratch(&cur_logits, &y, top_k, top_p, temperature, repetition_penalty, truncated, &mut sc);
             let token = gumbel_sample(&probs, rng);
             tokens.push(token);

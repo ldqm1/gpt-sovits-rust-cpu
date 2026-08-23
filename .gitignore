@@ -28,6 +28,15 @@
 # 记忆文档（磁盘保留，git 排除）
 /docs/
 
+# iterate 运行时与配置（磁盘保留，git 排除）
+/.iterate/
+/iterate.config.yaml
+/iterate.config.yaml.bak-*
+
+# ar_prof / 成品语音测试的输出（运行后散落根目录）
+/ar_prof_*.json
+/ar_prof_matmul.csv
+
 # 调试产物（git 排除）
 /testcases/**/DEBUG_*.npz
 /models/golden/thr_*.npy

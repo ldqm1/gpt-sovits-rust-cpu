@@ -85,7 +85,7 @@ fn kv2() -> anyhow::Result<()> {
     let mut k4: Vec<Vec<f32>> = Vec::new();
     let mut v4: Vec<Vec<f32>> = Vec::new();
     for i in 0..24 {
-        let (k, v) = ArModel::init_kv(16, 512, KvLayout::HdhL, &k3[i][..l*512], &v3[i][..l*512]);
+        let (k, v) = ArModel::init_kv(16, 512, KvLayout::HdhL, &k3[i][..l*512], &v3[i][..l*512], 0);
         k4.push(k);
         v4.push(v);
     }
