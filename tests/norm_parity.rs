@@ -1,10 +1,10 @@
-//! 文本规范化对拍：Rust normalize_zh vs Python TextNormalizer
+﻿//! 文本规范化对拍：Rust normalize_zh vs Python TextNormalizer
 use gpt_sovits_rs::text_norm;
 
 #[test]
 fn normalization_parity() {
     let t2s = text_norm::make_t2s_from_source();
-    let raw = std::fs::read_to_string("models/golden/norm_golden.json").unwrap();
+    let raw = std::fs::read_to_string("testdata/norm_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

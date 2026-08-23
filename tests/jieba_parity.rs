@@ -1,4 +1,4 @@
-//! jieba 分词对拍：Rust DAG+DP vs Python jieba.cut
+﻿//! jieba 分词对拍：Rust DAG+DP vs Python jieba.cut
 use gpt_sovits_rs::jieba::Jieba;
 
 #[test]
@@ -7,7 +7,7 @@ fn jieba_cut_parity() {
         "models/jieba_export/dict.json",
         "models/jieba_export",
     ).unwrap();
-    let raw = std::fs::read_to_string("models/golden/jieba_golden.json").unwrap();
+    let raw = std::fs::read_to_string("testdata/jieba_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

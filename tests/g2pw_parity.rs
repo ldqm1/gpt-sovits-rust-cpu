@@ -1,4 +1,4 @@
-//! G2PW 多音字消歧对拍：Rust predict_char vs Python g2pw.lazy_pinyin
+﻿//! G2PW 多音字消歧对拍：Rust predict_char vs Python g2pw.lazy_pinyin
 use gpt_sovits_rs::g2pw::G2PW;
 
 #[test]
@@ -8,7 +8,7 @@ fn g2pw_parity() {
         "models/g2pw",
         "models/tokenizer/tokenizer.json",
     ).unwrap();
-    let raw = std::fs::read_to_string("models/golden/g2pw_golden.json").unwrap();
+    let raw = std::fs::read_to_string("testdata/g2pw_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

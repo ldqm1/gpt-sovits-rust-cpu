@@ -1,4 +1,4 @@
-//! chinese2 端到端对拍：Rust chinese2_g2p_rust vs Python g2p
+﻿//! chinese2 端到端对拍：Rust chinese2_g2p_rust vs Python g2p
 use gpt_sovits_rs::g2pw::G2PW;
 use gpt_sovits_rs::jieba::Jieba;
 use gpt_sovits_rs::text_proc::{CorrectDict, chinese2_g2p_rust};
@@ -12,7 +12,7 @@ fn chinese2_e2e_parity() {
         "models/tokenizer/tokenizer.json",
     ).unwrap();
     let correct = CorrectDict::load("models/jieba_export/polyphonic_rep.json");
-    let raw = std::fs::read_to_string("models/golden/chinese2_golden.json").unwrap();
+    let raw = std::fs::read_to_string("testdata/chinese2_golden.json").unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut pass = true;
     if let Some(obj) = v.as_object() {

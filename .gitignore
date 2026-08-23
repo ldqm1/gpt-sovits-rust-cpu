@@ -31,6 +31,13 @@
 # 模型对拍基准（与具体模型绑定，不入库；测试需自行生成）
 /models/golden/
 
+# 模型绑定的测试快照（特定模型+参考音频的特征，不入库）
+/testcases/**/snapshots/
+/testcases/sampling_ref.npz
+/testcases/golden_kv0.npz
+/models/golden/dsp_golden.npz
+/models/golden/fbank_golden.npy
+
 # iterate 运行时与配置（磁盘保留，git 排除）
 /.iterate/
 /iterate.config.yaml
