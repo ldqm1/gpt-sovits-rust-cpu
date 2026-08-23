@@ -1,4 +1,4 @@
-//! 中文变调（复刻 tone_sandhi.py：一/不/轻声/三声 + 合并预处理）
+﻿//! 中文变调（复刻 tone_sandhi.py：一/不/轻声/三声 + 合并预处理）
 use std::collections::HashSet;
 
 pub struct ToneSandhi {
@@ -10,7 +10,7 @@ pub struct ToneSandhi {
 impl ToneSandhi {
     pub fn new() -> Self {
         // must_neural_tone_words 从 tone_sandhi.py 提取（内嵌常用）
-        let neural: &str = include_str!("../neural_words.txt");
+        let neural: &str = include_str!("data/neural_words.txt");
         let must_neural_tone_words = neural.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let must_not_neural_tone_words = HashSet::from([
             "我们".into(), "你们".into(), "他们".into(), "女士".into(), "男士".into(), "孩子".into(), "日子".into(), "桌子".into(),

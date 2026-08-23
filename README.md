@@ -45,11 +45,9 @@ gpt-sovits-rs/
 │   ├── text_model.rs     # 文本特征（jieba/g2pw/BERT）
 │   ├── text_norm.rs / text_proc.rs / g2pw.rs / jieba.rs / tokenizer.rs  # 文本前端
 │   └── audio/            # 音频 DSP（重采样/STFT/fbank/wav）
-├── tests/                # 保留：纯文本前端对拍（与模型无关）
-├── testdata/             # 文本对拍 golden（json）
-├── scripts/              # 模型图编辑 / 打包 / 测试脚本
+├── scripts/              # 打包 / 模型优化图构建 / 测试脚本
 ├── docs/                 # 详细文档（见「文档索引」）
-├── archive/              # 归档：模型绑定测试与数据（git 排除）
+├── archive/              # 作者本地对拍测试与数据（git 排除，不随仓库分发）
 ├── start_server.bat      # 一键启动（release 程序 + 工作区模型）
 ├── Cargo.toml / LICENSE / README.md
 └── models/               # 模型（大文件 git 排除，自行放置）
@@ -180,19 +178,11 @@ curl -N -X POST http://127.0.0.1:9880/tts -H "Content-Type: application/json" -d
 
 ## 测试
 
-```bash
-# 纯文本前端对拍（jieba/分词/归一化/音素化/tokenizer）——需要 models/ 下的开源词典
-cargo test --release --test norm_parity
-cargo test --release --test jieba_parity
-cargo test --release --test tokenizer_parity
+本仓库的**正确性验证由作者在本地完成**（文本前端对拍、AR/SoVITS 与 Python 参考的数值/音频逐位对拍），下载用户**无需运行测试**即可使用。
 
-# 需要 g2pW.onnx（606MB 开源模型，从 https://github.com/GitYCC/g2pW 获取后放 models/g2pw/）
-cargo test --release --test g2pw_parity
-cargo test --release --test chinese2_parity
-```
-
-- 保留的测试均为**纯文本处理对拍**（与具体模型无关），golden 数据在 `testdata/`。
-- 依赖模型/快照的推理对拍测试（ar/sovits/stream/kv 等）已移入 `archive/tests/`，需自行准备模型后恢复。
+- 全部对拍测试位于 `archive/tests/`（含文本前端、AR、SoVITS、流式、基准），依赖的作者本地模型/快照/音频也在 `archive/`，不随仓库分发。
+- 如需自行验证，可从 `archive/tests/` 恢复测试，并准备对应模型与 golden 数据。
+- `cargo build --release` 无需任何测试文件。
 
 ## 调试
 
