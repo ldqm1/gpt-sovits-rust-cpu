@@ -157,7 +157,7 @@ fn bench_all() {
         });
     }
 
-    stat("AR generate（整段）", 3, || {
+    stat("AR generate（整段）", 5, || {
         let out = ar.generate(&phones, &bert, &prompts, &mask, Some(1), 1.0, 1.0, 1.35, 50 * 54, &mut rand::thread_rng()).unwrap();
         black_box(out.tokens.len());
     });
