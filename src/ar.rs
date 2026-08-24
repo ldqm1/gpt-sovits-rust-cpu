@@ -285,6 +285,7 @@ impl ArModel {
         temperature: f32,
         repetition_penalty: f32,
         early_stop_num: i64,
+        min_len: usize,
         rng: &mut impl rand::Rng,
     ) -> Result<ArOutput> {
         let n = phones.len();
@@ -330,16 +331,17 @@ impl ArModel {
         // 预构造 KV 输入名（避免每步每层 format! 分配）；采样 scratch 跨步复用缓冲
         let kv_names: Vec<String> = (0..self.num_layers).flat_map(|i| [format!("in_k_{i}"), format!("in_v_{i}")]).collect();
         let mut sc = SampleScratch::default();
-        // 最小长度保护（AR_MIN_LEN 未设置或 0 时关闭，行为与 Python 参考一致）：
+        // 最小长度保护（min_len=0 关闭，行为与 Python 参考一致；由调用方按请求计算，
+        // 避免进程级 env 在并发请求间互相覆盖）：
         // gen_len 不足 min_len 时屏蔽 EOS 列，禁止早停 → 杜绝缺字。
-        let min_len: usize = std::env::var("AR_MIN_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let min_len = min_len;
         loop {
             // 1. 采样（与 Python infer_panel_naive 一致：idx<11 时去掉 EOS 列，禁止早停；
             //    扩展：gen_len < min_len 时同样禁 EOS，保证完整读出文本）
             let truncated = idx < 11 || (min_len > 0 && gen_len < min_len);
             let probs = logits_to_probs_scratch(&cur_logits, &y, top_k, top_p, temperature, repetition_penalty, truncated, &mut sc);
             let token = gumbel_sample(&probs, rng);
-            logits_all.push(cur_logits);
+            logits_all.push(cur_logits.clone());
             tokens.push(token);
             y.push(token);
             gen_len = y.len() - p;
@@ -350,6 +352,25 @@ impl ArModel {
                 stop = true;
                 y.pop();
                 gen_len = y.len() - p;
+            }
+            // 对齐 Python t2s_model.py / onnx_export.py: `torch.argmax(logits,-1)==EOS or samples==EOS`
+            //   —— logits 峰值即 EOS 时（虽采样未中）也停（无条件，Python 无 idx<11 概念）。
+            //   但 min_len（AR_MIN_LEN 自研保护）期间采样已禁 EOS，argmax==EOS 也须忽略，
+            //   否则保护被 argmax 判停绕过 → 首步即停、产出空序列（tokens=1 bug）。
+            //   配置入口：AR_EARLY_STOP=0 关闭 argmax 早停（仅采样==EOS 停），默认 1。
+            let argmax_stop = !stop && std::env::var("AR_EARLY_STOP").map(|v| v != "0").unwrap_or(true)
+                && !(min_len > 0 && gen_len < min_len);
+            if argmax_stop {
+                let argmax_is_eos = cur_logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|&(_, a), &(_, b)| a.partial_cmp(b).unwrap())
+                    .map_or(false, |(mi, _)| mi == self.eos as usize);
+                if argmax_is_eos {
+                    stop = true;
+                    y.pop();
+                    gen_len = y.len() - p;
+                }
             }
             if idx == 1499 {
                 stop = true;
@@ -441,6 +462,7 @@ impl ArModel {
         repetition_penalty: f32,
         early_stop_num: i64,
         chunk_len: usize,
+        min_len: usize,
         mut on_chunk: impl FnMut(&[i64], bool) -> anyhow::Result<()>,
         rng: &mut impl rand::Rng,
     ) -> Result<ArOutput> {
@@ -483,8 +505,8 @@ impl ArModel {
         // 预构造 KV 输入名；采样 scratch 跨步复用
         let kv_names: Vec<String> = (0..self.num_layers).flat_map(|i| [format!("in_k_{i}"), format!("in_v_{i}")]).collect();
         let mut sc = SampleScratch::default();
-        // 最小长度保护（同 generate）
-        let min_len: usize = std::env::var("AR_MIN_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        // 最小长度保护（参数化，同 generate；min_len=0 关闭）
+        let min_len = min_len;
         loop {
             let truncated = idx < 11 || (min_len > 0 && gen_len < min_len);
             let probs = logits_to_probs_scratch(&cur_logits, &y, top_k, top_p, temperature, repetition_penalty, truncated, &mut sc);
@@ -501,6 +523,22 @@ impl ArModel {
                 y.pop();
                 chunk_buf.pop();
                 gen_len = y.len() - p;
+            }
+            // 对齐 Python: argmax(logits)==EOS 也停（min_len 保护期间忽略，同 generate；AR_EARLY_STOP=0 可关闭）
+            let argmax_stop = !stop && std::env::var("AR_EARLY_STOP").map(|v| v != "0").unwrap_or(true)
+                && !(min_len > 0 && gen_len < min_len);
+            if argmax_stop {
+                let argmax_is_eos = cur_logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|&(_, a), &(_, b)| a.partial_cmp(b).unwrap())
+                    .map_or(false, |(mi, _)| mi == self.eos as usize);
+                if argmax_is_eos {
+                    stop = true;
+                    y.pop();
+                    chunk_buf.pop();
+                    gen_len = y.len() - p;
+                }
             }
             if idx == 1499 {
                 stop = true;

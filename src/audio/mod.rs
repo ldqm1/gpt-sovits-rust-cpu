@@ -148,11 +148,15 @@ pub fn decode_wav16(path: &str) -> Result<(Vec<f32>, u32)> {
         }
         _ => return Err(anyhow::anyhow!("unsupported bits {bits}")),
     }
-    // 单声道化：取第 0 通道
+    // 单声道化：多声道取均值（对齐上游 api.py audio.mean(0)；曾取第 0 通道 → 立体声素材音色偏离）
     if channels > 1 {
         let mut mono = Vec::with_capacity(out.len() / channels as usize);
         for i in (0..out.len()).step_by(channels as usize) {
-            mono.push(out[i]);
+            let mut sum = 0.0f32;
+            for c in 0..channels as usize {
+                sum += out[i + c];
+            }
+            mono.push(sum / channels as f32);
         }
         Ok((mono, sample_rate))
     } else {
@@ -198,14 +202,17 @@ pub fn resample_simple(input: &[f32], orig_freq: u32, new_freq: u32) -> Vec<f32>
     out
 }
 
-/// STFT（复刻 torch.stft 默认参数）：reflect pad + hann 窗 + 逐 frame FFT
+/// STFT（复刻 torch.stft 常用路径）：reflect pad + hann 窗 + 逐 frame FFT
+/// 注意：当前 onnx 导出（sovits_decode.onnx）的 ssl_proj Conv(stride=2) 要求 refer 帧数为偶数，
+/// 无条件 pad 保证常见参考长度产出偶数帧（torch 训练数据加载亦 pad 对齐）。center=false 的
+/// 精确无 pad 会让参考帧数变奇 → /ssl_proj/Conv 崩溃（实测 hop=640 或 320+center=false 均崩）。
 /// 返回 [frames, n_fft/2+1] 复数（实部、虚部分别输出）
 pub fn stft_frames(
     input: &[f32],
     n_fft: usize,
     hop: usize,
     win: usize,
-    center: bool,
+    _center: bool,
 ) -> Vec<(f32, f32)> {
     use rustfft::{FftPlanner, num_complex::Complex};
     // 1) hann window（与 torch.hann_window 一致，periodic len=win；缓存复用）

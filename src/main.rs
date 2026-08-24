@@ -130,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         prompt_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         model_dir: models_dir.clone(),
         version: version.clone(),
+        verbose,
         ref_model,
         text_model,
     };

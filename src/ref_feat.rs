@@ -9,7 +9,7 @@ use ort::value::Tensor;
 use crate::audio;
 
 fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
-    r.map_err(|_| anyhow::anyhow!("ort error"))
+    r.map_err(|e| anyhow::anyhow!("ort error: {e:?}"))
 }
 
 fn load_session(path: &str) -> Result<Session> {
@@ -71,6 +71,8 @@ impl RefFeatureModel {
         let (_s2, codes) = out2[0].try_extract_tensor::<i64>()?;
         let prompt_semantic: Vec<i64> = codes.iter().copied().collect();
         // 2) 32k 路径: raw32 = resample(audio, sr, 32000)；归一化 + STFT refer_spec
+        // hop=320：与 sovits_decode.onnx 的 ref_enc/ssl_proj 导出约定一致（s2.json hop=640 仅数据配置，
+        // 强行 640 令 refer 帧数变奇 → ssl_proj Conv(stride=2) 崩溃；320 帧数 638 偶数稳定）
         let raw32 = audio::resample_simple(&audio_raw, sr, 32000);
         let raw32_len = raw32.len();
         let maxx = raw32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));

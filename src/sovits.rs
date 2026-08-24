@@ -14,7 +14,7 @@ use ort::value::Tensor;
 /// ort 的 builder/session/run 错误类型为非 Send 的泛型 Error<R>，不能直接用 ? 转 anyhow，
 /// 这里统一映射为字符串。
 fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> anyhow::Result<T> {
-    r.map_err(|_| anyhow::anyhow!("ort error"))
+    r.map_err(|e| anyhow::anyhow!("ort error: {e:?}"))
 }
 
 pub struct SoVitsDecoder {
@@ -244,7 +244,9 @@ impl SoVitsDecoder {
         }
         let out1 = ort_ok(p1.run(feed1))?;
         let (y_shape, y_data) = out1[0].try_extract_tensor::<f32>()?;
-        let (_ge_shape, ge_data) = out1[1].try_extract_tensor::<f32>()?;
+        let (ge_shape, ge_data) = out1[1].try_extract_tensor::<f32>()?;
+        // ge 维度随模型变化（v2=512 / v2ProPlus=1024）——不可硬编码 1024
+        let ge_dim = ge_shape[ge_shape.len() - 2] as usize;
         let in_len = y_shape[y_shape.len() - 1] as usize;
         anyhow::ensure!(out_len <= in_len || speed < 1.0, "speed target out of range");
         // 逐通道线性插值 y [1,ch,in_len] -> [1,ch,out_len]（ch = encoder2 输出通道 = 192）
@@ -255,7 +257,7 @@ impl SoVitsDecoder {
             y2.extend_from_slice(&upsample_linear1d_pub(seg, in_len, out_len));
         }
         let y2_t = Tensor::from_array(Array::from_shape_vec((1usize, ch, out_len), y2)?)?;
-        let ge_t = Tensor::from_array(Array::from_shape_vec((1usize, 1024, 1), ge_data.to_vec())?)?;
+        let ge_t = Tensor::from_array(Array::from_shape_vec((1usize, ge_dim, 1), ge_data.to_vec())?)?;
         let noise_t = Tensor::from_array(Array::from_shape_vec((1usize, 192, out_len), noise.to_vec())?)?;
         let out2 = ort_ok(p2.run(ort::inputs![
             "y" => y2_t,

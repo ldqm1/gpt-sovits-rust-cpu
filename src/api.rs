@@ -29,6 +29,7 @@ pub struct AppState {
     pub prompt_cache: Arc<Mutex<HashMap<String, Arc<(Vec<i64>, Vec<f32>)>>>>, // prompt_text+lang+version -> (phones, bert flat)
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
+    pub verbose: u8, // 重启用：重放 --verbose
     pub ref_model: Option<Arc<Mutex<crate::ref_feat::RefFeatureModel>>>, // Rust 参考特征（None=用 Python）
     pub text_model: Option<Arc<crate::text_model::TextModel>>, // Rust 文本特征（None=用 Python）
 }
@@ -346,13 +347,13 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         } else {
             Box::new(rand::thread_rng())
         };
-        // 最小长度保护：保证流式生成完整文本（否则 gumbel 提前 EOS -> 音频截断）
-        std::env::set_var("AR_MIN_LEN", (2 * n_text_ph).to_string());
+        // 最小长度保护（按请求传入，避免进程级 env 并发覆盖）：保证流式生成完整文本
+        let min_len = 2 * n_text_ph;
         let mut ar = ar_g;
         let gen_res = ar.get_mut().generate_streaming(
             &phones, &bert, &prompts, &mask,
             Some(req_top_k), req_top_p, req_temperature,
-            req_rp, 50 * 54, CHUNK,
+            req_rp, 50 * 54, CHUNK, min_len,
             |ct, is_final| {
                 // 只发 token 块，不阻塞 AR（有界 channel，SoVITS 稍慢时会自然背压）
                 tok_tx.send((ct.to_vec(), is_final)).map_err(|_| anyhow::anyhow!("tok channel closed"))?;
@@ -360,7 +361,11 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
             },
             &mut rng,
         );
-        let _ = gen_res;
+        // 流式 AR 错误必须到达客户端（此前 let _ 丢弃 → 截断音频无错误码）
+        if let Err(e) = gen_res {
+            crate::logd!(0, "[STREAM-ERR] AR 失败: {e}");
+            let _ = tx_a.blocking_send(Err(std::io::Error::other(format!("AR generation failed: {e}"))));
+        }
     });
     // 线程 B：SoVITS
     std::thread::spawn(move || {
@@ -395,7 +400,12 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
             let (audio, latent) = if is_first {
                 match dec.decode_stream_prompt(&prev, &phones_b, &refer_b, &sv_emb_b, &noise) {
                     Ok(v) => v,
-                    Err(_) => return, // 解码失败：终止流
+                    Err(e) => {
+                        // 解码失败：把错误送达客户端（此前静默终止流 -> 截断音频无错误码）
+                        crate::logd!(0, "[STREAM-ERR] stream_prompt 解码失败: {e}");
+                        let _ = tx.blocking_send(Err(std::io::Error::other(format!("stream_prompt decode failed: {e}"))));
+                        return;
+                    }
                 }
             } else {
                 let rl = (chunk_len + OVERLAP) as i64 * 2;
@@ -410,7 +420,11 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
                 });
                 match dec.decode_stream_step(&prev, &phones_b, &refer_b, &sv_emb_b, &noise, rl, of.as_deref().unwrap()) {
                     Ok(v) => v,
-                    Err(_) => return, // 解码失败：终止流
+                    Err(e) => {
+                        crate::logd!(0, "[STREAM-ERR] stream_step 解码失败: {e}");
+                        let _ = tx.blocking_send(Err(std::io::Error::other(format!("stream_step decode failed: {e}"))));
+                        return;
+                    }
                 }
             };
             // 音频块拼接（TTS.py streaming 语义）
@@ -784,11 +798,11 @@ async fn run_tts(state: &AppState, req: &TtsRequest) -> Result<(Vec<u8>, String)
                 Box::new(rand::thread_rng())
             };
             let t_ar0 = std::time::Instant::now();
-            // 最小长度保护：保证每段生成完整文本（gumbel 提前 EOS -> 缺字/截断）
-            std::env::set_var("AR_MIN_LEN", (2 * ft.text_phones.len()).to_string());
+            // 最小长度保护（按请求传入，避免进程级 env 并发覆盖）：保证每段生成完整文本
+            let min_len = 2 * ft.text_phones.len();
             let out = ar.get_mut().generate(
                 &ft.phones, &ft.bert, &ft.prompts, &ft.mask,
-                Some(top_k), top_p, temp, rp, 50 * 54, &mut rng,
+                Some(top_k), top_p, temp, rp, 50 * 54, min_len, &mut rng,
             );
             match out {
                 Ok(o) => {
@@ -929,7 +943,16 @@ async fn set_gpt_weights(State(state): State<AppState>, Query(q): Query<PathReq>
     match state.frontend.export_ar(&q.weights_path).await {
         Ok(dir) => {
             let prompt_path = format!("{dir}/ar_prompt.onnx");
-            let step_path = format!("{dir}/ar_step.onnx");
+            // step 文件按当前模型变体选择（与 main.rs 一致：P3/NKV 优先级）
+            let nkv = std::env::var("AR_MODEL_NKV").map(|v| v == "1").unwrap_or(false);
+            let p3 = std::env::var("AR_MODEL_P3").map(|v| v == "1").unwrap_or(false);
+            let step_path = if p3 {
+                format!("{dir}/ar_step_p3.onnx")
+            } else if nkv {
+                format!("{dir}/ar_step_nkv.onnx")
+            } else {
+                format!("{dir}/ar_step.onnx")
+            };
             let mut v = Vec::with_capacity(state.ar.capacity());
             for _ in 0..state.ar.capacity() {
                 match ArModel::new(&prompt_path, &step_path, 512, 16, 1024) {
@@ -995,12 +1018,32 @@ async fn control(State(state): State<AppState>, Query(q): Query<ControlReq>) -> 
             Json(OkResp { message: "success".into() }).into_response()
         }
         "restart" => {
-            std::thread::spawn(|| {
+            // 真正重载模型：以相同参数拉起新实例，当前进程退出（无人值守亦可恢复）
+            let version = state.version.clone();
+            let models_dir = state.model_dir.clone();
+            let verbose = state.verbose;
+            let restart_info = format!("restart initiated ({} {})", version, models_dir);
+            std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                // 重新加载模型（等价重启推理状态）
-                std::process::exit(0);
+                let exe = std::env::current_exe().unwrap_or_default();
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.arg(&version);
+                if !models_dir.is_empty() && models_dir != "models" {
+                    cmd.arg("--models-dir").arg(&models_dir);
+                }
+                if verbose > 0 {
+                    cmd.arg("--verbose").arg(verbose.to_string());
+                }
+                // 让子进程继承工作目录与环境（模型相对路径/ORT_DYLIB_PATH 等一致）
+                match cmd.spawn() {
+                    Ok(_) => { std::process::exit(0); }
+                    Err(e) => {
+                        eprintln!("[restart] spawn failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
             });
-            Json(OkResp { message: "success".into() }).into_response()
+            Json(OkResp { message: restart_info }).into_response()
         }
         other => Json(serde_json::json!({"message": format!("unknown command: {other}")})).into_response(),
     }
