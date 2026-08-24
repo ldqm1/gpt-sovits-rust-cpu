@@ -40,14 +40,8 @@ pub fn convert_finals(pinyin: &str) -> String {
         if "uūúǔù".contains(first) { p = chars[1..].iter().collect(); }
         else { p = "u".to_string() + &chars[1..].iter().collect::<String>(); }
     }
-    // iou/uei/uen 还原（仅带声母时；零声母 yun->vn 不得变 yuen）
-    if has_initial {
-        if p.ends_with("ui") { p = p.replace("ui", "uei"); }
-        else if p.ends_with("iu") { p = p.replace("iu", "iou"); }
-        else if p.ends_with("un") { p = p.replace("un", "uen"); }
-    }
-    // jqx + 韵母开头 u/ü -> v（ju/qu/xu/jue/que/xue 等）——pypinyin to_finals_tone3 输出 v
-    // 注意：去掉声母后韵母应为 v/ve/van/vn，故转换后同时用不拼声母的 v 形式参与 FINALS 检查
+    // jqx + u -> ü（须在 un/iu/ui 改写前：jun->jün 而非 juen，保证 jv 系列直通）
+    // 覆盖 ju/qu/xu/jue/que/xue/juan/quan/xuan/jun/qun/xun
     let jqx_uv = if let Some(c0) = p.chars().next() {
         let c1 = p.chars().nth(1);
         (c0 == 'j' || c0 == 'q' || c0 == 'x') && c1 == Some('u')
@@ -56,6 +50,13 @@ pub fn convert_finals(pinyin: &str) -> String {
         let mut chars: Vec<char> = p.chars().collect();
         chars[1] = 'ü';
         p = chars.into_iter().collect();
+    }
+    // iou/uei/uen 还原（仅带声母时；零声母 yun->vn 不得变 yuen；
+    // jqx 已换 ü，jün/jüe 等不再触发 un/ui/iu 改写）
+    if has_initial {
+        if p.ends_with("ui") { p = p.replace("ui", "uei"); }
+        else if p.ends_with("iu") { p = p.replace("iu", "iou"); }
+        else if p.ends_with("un") { p = p.replace("un", "uen"); }
     }
     // ü 系列 -> v 系列（pypinyin to_finals_tone3 用 v 表示 ü）
     let mut p2 = String::new();
