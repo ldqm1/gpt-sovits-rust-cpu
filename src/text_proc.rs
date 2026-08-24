@@ -16,13 +16,17 @@ const FINALS: [&str; 38] = [
     "er", "ê", "v",
 ];
 
-/// 韵母还原（复刻 convert_zero_consonant + convert_uv + iou/uei/uen）
+/// 韵母还原 + ü→v（复刻 pypinyin to_finals_tone3 语义：yu→v, jqx+u→v, nv/lv→v）
+/// 输入可带声调数字（如 "yu2"），输出如 "v2"/"ve4"/"van2"/"vn1"（对拍 pypinyin）
 pub fn convert_finals(pinyin: &str) -> String {
     let raw = pinyin.to_string();
-    let mut p = pinyin.to_string();
-    // y: yu->ü, yi->i, y->i
-    let ys: &[char] = &['y'];
-    let _ = ys;
+    // 剥离尾部声调数字（0-5）——对拍 pypinyin：声调仅作后缀，不参与韵母匹配
+    let (body, tone) = split_tone3(pinyin);
+    // 零声母标志：raw 不含声母（bpmfdtnlgkhjqxzhchshrzcs+...）
+    let has_initial = INITIALS.iter().any(|i| raw.starts_with(i));
+    let mut p = body.to_string();
+
+    // y 开头：yu->ü, yi->i, y->i（零声母）
     if p.starts_with('y') && p.chars().count() > 1 {
         let chars: Vec<char> = p.chars().collect();
         let first = chars[1];
@@ -36,19 +40,43 @@ pub fn convert_finals(pinyin: &str) -> String {
         if "uūúǔù".contains(first) { p = chars[1..].iter().collect(); }
         else { p = "u".to_string() + &chars[1..].iter().collect::<String>(); }
     }
-    // iou/uei/uen 还原（带声母时的简写 -> 标准韵母）
-    if p.ends_with("ui") { p = p.replace("ui", "uei"); }
-    else if p.ends_with("iu") { p = p.replace("iu", "iou"); }
-    else if p.ends_with("un") { p = p.replace("un", "uen"); }
-    if !FINALS.contains(&p.as_str()) { return raw; }
-    // convert_uv: jqx + u -> ü
+    // iou/uei/uen 还原（仅带声母时；零声母 yun->vn 不得变 yuen）
+    if has_initial {
+        if p.ends_with("ui") { p = p.replace("ui", "uei"); }
+        else if p.ends_with("iu") { p = p.replace("iu", "iou"); }
+        else if p.ends_with("un") { p = p.replace("un", "uen"); }
+    }
+    // jqx + 韵母开头 u/ü -> v（ju/qu/xu/jue/que/xue 等）——pypinyin to_finals_tone3 输出 v
+    // 注意：去掉声母后韵母应为 v/ve/van/vn，故转换后同时用不拼声母的 v 形式参与 FINALS 检查
+    let jqx_uv = if let Some(c0) = p.chars().next() {
+        let c1 = p.chars().nth(1);
+        (c0 == 'j' || c0 == 'q' || c0 == 'x') && c1 == Some('u')
+    } else { false };
+    if jqx_uv {
+        let mut chars: Vec<char> = p.chars().collect();
+        chars[1] = 'ü';
+        p = chars.into_iter().collect();
+    }
+    // ü 系列 -> v 系列（pypinyin to_finals_tone3 用 v 表示 ü）
     let mut p2 = String::new();
-    let c: Vec<char> = p.chars().collect();
-    if c.len() >= 2 && (c[0] == 'j' || c[0] == 'q' || c[0] == 'x') && c[1] == 'u' {
-        p2 = format!("{}{}", c[0], "ü") + &c[2..].iter().collect::<String>();
-    } else { p2 = p.clone(); }
-    // iou->iou 已存在，iu->iou 等（这里 p 已还原到标准韵母，直接返回）
-    p2
+    for ch in p.chars() {
+        if ch == 'ü' { p2.push('v'); } else { p2.push(ch); }
+    }
+    // FINALS 检查（去声调后；FINALS 同时含 ü 与 v 两种写法）
+    // 若带声母（如 ju->jv），剥离声母后韵母（v）也应匹配——故构造 韵母-only 候选
+    let base_full: String = p2.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let fin_only: String = if let Some(f) = INITIALS.iter().find(|i| base_full.starts_with(**i)) {
+        base_full[f.len()..].to_string()
+    } else { base_full.clone() };
+    let fin_alt = fin_only.replace('v', "ü");
+    let ok = FINALS.contains(&base_full.as_str())
+        || FINALS.contains(&fin_only.as_str())
+        || FINALS.contains(&fin_alt.as_str());
+    if !ok { return raw; }
+    match tone {
+        Some(n) => format!("{p2}{n}"),
+        None => p2,
+    }
 }
 
 fn get_initials(pinyin: &str, strict: bool) -> String {
