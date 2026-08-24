@@ -68,22 +68,6 @@ fn get_finals(pinyin: &str, _strict: bool) -> String {
     fin
 }
 
-/// 带调字符转数字
-fn symbol_to_num(p: &str) -> String {
-    const MAP: [(&str, &str); 26] = [
-        ("ā", "a1"), ("á", "a2"), ("ǎ", "a3"), ("à", "a4"),
-        ("ē", "e1"), ("é", "e2"), ("ě", "e3"), ("è", "e4"),
-        ("ō", "o1"), ("ó", "o2"), ("ǒ", "o3"), ("ò", "o4"),
-        ("ī", "i1"), ("í", "i2"), ("ǐ", "i3"), ("ì", "i4"),
-        ("ū", "u1"), ("ú", "u2"), ("ǔ", "u3"), ("ù", "u4"),
-        ("ǖ", "v1"), ("ǘ", "v2"), ("ǚ", "v3"), ("ǜ", "v4"),
-        ("ń", "n2"), ("ǹ", "n4"),
-    ];
-    let mut r = p.to_string();
-    for (s, n) in MAP { r = r.replace(s, n); }
-    r
-}
-
 /// TONE3 转 finals_tone3（复刻 to_finals_tone3）
 /// 输入 TONE3 如 "ni3"、"de5"
 pub fn to_finals_tone3(pinyin: &str) -> String {
@@ -212,9 +196,7 @@ fn assemble_phones(seg: &str, seg_cut: &[(String, String)], pinyins: &[String], 
         // tone_sandhi（一/不/轻声/三声）
         static TS: std::sync::OnceLock<ToneSandhi> = std::sync::OnceLock::new();
         let ts = TS.get_or_init(ToneSandhi::new);
-        if word.contains("个") { eprintln!("MT before: word={} pos={} finals={:?}", word, pos, sub_finals); }
         ts.modified_tone(word, pos, &mut sub_finals);
-        if word.contains("个") { eprintln!("MT after:  word={} finals={:?}", word, sub_finals); }
         // 儿化
         let (si2, sf2) = merge_erhua(&sub_initials, &sub_finals, word, pos);
         for (c, v) in si2.iter().zip(sf2.iter()) {

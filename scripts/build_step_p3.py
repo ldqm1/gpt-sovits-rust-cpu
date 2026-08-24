@@ -11,10 +11,7 @@ SCALE = 5.656854152679443
 m = onnx.load(SRC)
 g = m.graph
 
-def producer(t):
-    for n in g.node:
-        if t in n.output: return n
-    return None
+
 
 def name_by(name):
     return next((n for n in g.node if n.name == name), None)

@@ -140,12 +140,6 @@ impl ArModel {
         Ok(())
     }
 
-    /// 4D 模式下每层 KV 的 head_dim（K: H×Dh×L，V: H×L×Dh）
-    #[allow(dead_code)]
-    fn head_dim(&self) -> usize {
-        self.model_dim / self.num_head
-    }
-
     /// 从 prompt 3D 输出（每层 [L,512]）初始化 KV 缓冲。
     /// Ldh：直接平铺；HdhL：一次性 3D→4D 边界转换（K→[H,Dh,L]，V→[H,L,Dh]）；
     /// HLDh（P3）：写入固定 [H,MAXL,Dh]，prompt KV 放前 l 列，后续 position write。

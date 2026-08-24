@@ -43,6 +43,12 @@
 /iterate.config.yaml
 /iterate.config.yaml.bak-*
 
+# codegraph 索引（工具产物，不入库）
+/.codegraph/
+
+# Python 字节码缓存
+__pycache__/
+
 # ar_prof / sovits_prof / 成品语音测试的输出（运行后散落根目录）
 /ar_prof_*.json
 /ar_prof_matmul.csv

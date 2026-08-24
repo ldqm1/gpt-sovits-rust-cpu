@@ -14,38 +14,6 @@ impl NpArray {
     pub fn elem_count(&self) -> usize {
         self.shape.iter().product()
     }
-    /// 若 fortran_order 且 rank>=2，把列主序重排为行主序后返回原始字节序元素
-    fn reorder(&self, elems: impl ExactSizeIterator<Item = u8> + Clone) -> Vec<u8> {
-        if !self.fortran || self.shape.len() < 2 {
-            return elems.collect();
-        }
-        // 转置 rank>=2：生成 row-major 索引，读取 col-major data
-        let dims: Vec<usize> = self.shape.clone();
-        let total: usize = dims.iter().product();
-        let mut out = Vec::with_capacity(total);
-        // row-major 到 col-major 的索引映射：out[rm_idx] = in[cm_idx]
-        // 计算 col-major 的 strides
-        let mut cstrides = vec![1usize; dims.len()];
-        for i in (1..dims.len()).rev() {
-            cstrides[i - 1] = cstrides[i] * dims[i];
-        }
-        let rank = dims.len();
-        let mut idx = vec![0usize; rank];
-        for _ in 0..total {
-            let mut cm = 0usize;
-            for r in 0..rank { cm += idx[r] * cstrides[r]; }
-            for k in 0..4 {
-                out.push(elems.clone().nth(cm * 4 + k).unwrap_or(0));
-            }
-            // 行主序递增
-            for r in (0..rank).rev() {
-                idx[r] += 1;
-                if idx[r] < dims[r] { break; }
-                idx[r] = 0;
-            }
-        }
-        out
-    }
 
     pub fn as_f32(&self) -> Vec<f32> {
         debug_assert_eq!(self.dtype, "<f4");

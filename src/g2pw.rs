@@ -356,20 +356,6 @@ impl G2PW {
     }
 }
 
-/// 找子串在文本中的字符偏移（按字符，非字节）
-fn find_substr_offset(text: &str, sub: &str) -> Option<usize> {
-    let t: Vec<char> = text.chars().collect();
-    let s: Vec<char> = sub.chars().collect();
-    if s.is_empty() || s.len() > t.len() { return None; }
-    'outer: for i in 0..=(t.len() - s.len()) {
-        for j in 0..s.len() {
-            if t[i + j] != s[j] { continue 'outer; }
-        }
-        return Some(i);
-    }
-    None
-}
-
 /// 把非汉字符号过滤分隔（简单版：只保留汉字块）
 fn split_han_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
