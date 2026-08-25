@@ -1,5 +1,5 @@
 //! M6: HTTP API（api_v2.py 兼容，含 /control /set_* 端点）
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
@@ -26,7 +26,7 @@ pub struct AppState {
     pub ar: Arc<ModelPool<ArModel>>,
     pub sovits: Arc<ModelPool<SoVitsDecoder>>,
     pub ref_cache: Arc<Mutex<crate::lru::LruCache<Arc<RefFeature>>>>, // 容量上限防无限膨胀（LRU）
-    pub prompt_cache: Arc<Mutex<HashMap<String, Arc<(Vec<i64>, Vec<f32>)>>>>, // prompt_text+lang+version -> (phones, bert flat)
+    pub prompt_cache: Arc<Mutex<crate::lru::LruCache<Arc<(Vec<i64>, Vec<f32>)>>>>, // prompt_text+lang+version -> (phones, bert flat)；容量受限
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
     pub verbose: u8, // 重启用：重放 --verbose
@@ -522,9 +522,10 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         }
         let mut done = buf.len() < prebuffer_bytes;
         crate::logd!(2, "[PACE] prebuffer: {} bytes (target {}) done={}", buf.len(), prebuffer_bytes, done);
-        // 阶段2：预缓冲完成，先发 header（如果 buf 开头是 header 44B）
-        if !done {
-            // 发 buffer 中已积攒的预缓冲音频（保证客户端开播即有 PREBUFFER 秒）
+        // 阶段2：无论 prebuffer 是否攒满，缓冲内的内容都发给客户端：
+        //   - done=false（攒满）→ 正常开播（header + 预缓冲音频）
+        //   - done=true（流提前结束，短文本）→ 也 flush（否则短文本客户端收到空 200）
+        if !buf.is_empty() {
             let first: Vec<u8> = buf.drain(..).collect();
             if ptx.send(Ok(axum::body::Bytes::from(first))).await.is_err() { return; }
         }
@@ -609,7 +610,8 @@ async fn text_features_for(
             let (ppid, pbert) = text_feature_rust_first(state, &req.prompt_text, &req.prompt_lang, version).await?;
             let arc = Arc::new((ppid, pbert));
             let mut pc = state.prompt_cache.lock().unwrap();
-            pc.entry(pkey).or_insert_with(|| arc.clone()).clone() // 双检插入
+            pc.insert(pkey, arc.clone()); // 容量受限（FIFO 淘汰），防无限膨胀
+            arc
         }
     };
     Ok((Some(ppb), tpid, tbert))
