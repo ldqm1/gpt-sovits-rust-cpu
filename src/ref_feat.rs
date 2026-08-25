@@ -52,6 +52,13 @@ impl RefFeatureModel {
         };
         let (audio_raw, sr) = audio::decode_audio(&resolved)?;
         anyhow::ensure!(sr == 48000 || sr == 32000, "参考音频须 48k/32k，实际 {sr}");
+        // 时长校验（对齐 Python 上游强校验：参考音频须 3~10 秒，过短/过长拒绝）
+        let dur_s = audio_raw.len() as f64 / sr as f64;
+        anyhow::ensure!(
+            dur_s >= 3.0 && dur_s <= 10.0,
+            "参考音频时长须 3~10 秒，实际 {dur_s:.2}s（{sr}Hz, {} 样本）",
+            audio_raw.len()
+        );
         // 1) wav16k = resample(audio, sr, 16000) + pad 9600 zeros
         let wav16k_base = audio::resample_simple(&audio_raw, sr, 16000);
         let mut wav16k = Vec::with_capacity(wav16k_base.len() + 9600);

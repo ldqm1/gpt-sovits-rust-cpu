@@ -25,7 +25,7 @@ pub struct AppState {
     // 模型会话池：ort rc.13 Session::run 需要 &mut，并发推理靠池内多实例独占租借
     pub ar: Arc<ModelPool<ArModel>>,
     pub sovits: Arc<ModelPool<SoVitsDecoder>>,
-    pub ref_cache: Arc<Mutex<HashMap<String, Arc<RefFeature>>>>, // Arc 值：命中仅引用计数，免深拷贝
+    pub ref_cache: Arc<Mutex<crate::lru::LruCache<Arc<RefFeature>>>>, // 容量上限防无限膨胀（LRU）
     pub prompt_cache: Arc<Mutex<HashMap<String, Arc<(Vec<i64>, Vec<f32>)>>>>, // prompt_text+lang+version -> (phones, bert flat)
     pub model_dir: String, // 热切换 ONNX 输出目录（Python /export_* 返回）
     pub version: String, // v2 / v2ProPlus
@@ -675,7 +675,7 @@ async fn get_ref_feature(state: &AppState, path: &str, version: &str) -> Result<
     let arc = Arc::new(rf);
     {
         let mut cache = state.ref_cache.lock().unwrap();
-        cache.entry(key).or_insert_with(|| arc.clone()); // 双检插入，避免重复计算
+        cache.insert(key, arc.clone()); // LRU：容量超限自动淘汰最旧（防无限膨胀）
     }
     Ok(arc)
 }
@@ -923,7 +923,13 @@ fn flat(m: &[Vec<f32>]) -> Vec<f32> {
 // ---------- /set_* 与 /control ----------
 async fn set_refer_audio(State(state): State<AppState>, Query(q): Query<RefReq>) -> Response {
     match get_ref_feature(&state, &q.refer_audio_path, &state.version).await {
-        Ok(_) => Json(OkResp { message: "success".into() }).into_response(),
+        Ok(rf) => {
+            // 重新设置参考后清空缓存：旧 {version:path} 特征不再命中（避免参考被覆盖后仍用旧特征）
+            state.ref_cache.lock().unwrap().clear();
+            // 重新插入刚计算的参考（与旧键同路径则覆盖；不同路径则旧文件特征被淘汰）
+            state.ref_cache.lock().unwrap().insert(format!("{}:{}", state.version, q.refer_audio_path), rf);
+            Json(OkResp { message: "success".into() }).into_response()
+        }
         Err(e) => (
             axum::http::StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"message": "set refer audio failed", "Exception": e.to_string()})),

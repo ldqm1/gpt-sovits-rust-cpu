@@ -126,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
         frontend: FrontendClient::new("http://127.0.0.1:9881"),
         ar,
         sovits,
-        ref_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        ref_cache: std::sync::Arc::new(std::sync::Mutex::new(gpt_sovits_rs::lru::LruCache::new(64))),
         prompt_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         model_dir: models_dir.clone(),
         version: version.clone(),

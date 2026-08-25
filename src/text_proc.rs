@@ -360,9 +360,18 @@ pub fn bert_feature_zh(
     let dim = 1024usize;
     let seq = feat.len() / dim;
     if std::env::var("BERT_DBG").is_ok() { eprintln!("bert seq={} w2ph_len={} feat_len={}", seq, word2ph.len(), feat.len()); }
+    // BERT 长度不足保护：seq（BERT 有效 token 数）应 >= word2ph（音素数）。
+    // 若 BERT 因超长被截断（seq < word2ph），静默 `seq.min` 会生成长度不匹配/错位音素 → 报错暴露（对齐上游拒绝）。
+    if seq < word2ph.len() {
+        anyhow::bail!(
+            "BERT 特征长度不足: seq={seq} < word2ph={}（文本过超 BERT 上下文被截断）。建议拆分文本。norm={:?}",
+            word2ph.len(),
+            norm_text.chars().take(60).collect::<String>()
+        );
+    }
     // phone-major 中间（每 phone = token i 的 1024 维重复）
     let mut phone_major: Vec<f32> = Vec::with_capacity(dim * word2ph.iter().sum::<usize>());
-    for i in 0..seq.min(word2ph.len()) {
+    for i in 0..seq {
         let rep = word2ph[i];
         for _ in 0..rep {
             for d in 0..dim {

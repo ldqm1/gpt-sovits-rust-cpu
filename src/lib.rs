@@ -22,3 +22,4 @@ pub mod tone_sandhi;
 pub mod text_proc;
 pub mod opencpop_map;
 pub mod text_model;
+pub mod lru;
