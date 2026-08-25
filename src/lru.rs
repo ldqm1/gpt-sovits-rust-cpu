@@ -1,4 +1,6 @@
-//! 简易 LRU 缓存（固定容量，超限淘汰最旧）；用于 ref_cache 防无限膨胀 + 支持主动失效。
+//! 简易容量受限缓存（**FIFO 淘汰**，非严格 LRU——命中不提升顺序）。
+//! 容量上限防无限膨胀 + clear 主动失效（set_refer_audio 用）。
+//! 语义差异与"LRU"名称偏差已注释记录：ref_cache 场景命中率非关键（容量 64，淘汰仅防膨胀），FIFO 足够。
 use std::collections::{HashMap, VecDeque};
 
 pub struct LruCache<V> {

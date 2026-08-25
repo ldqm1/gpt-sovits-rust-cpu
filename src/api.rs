@@ -512,7 +512,11 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
         while buf.len() < prebuffer_bytes {
             match rx.recv().await {
                 Some(Ok(b)) => buf.extend(b.into_iter()),
-                Some(Err(_)) => break,
+                // 错误必须透传到客户端（HTTP 体流终止时携带；此前被 break 吞掉 → 客户端拿到 200+截断音频）
+                Some(Err(e)) => {
+                    let _ = ptx.send(Err(e)).await;
+                    return;
+                }
                 None => break,
             }
         }
@@ -530,7 +534,11 @@ async fn run_tts_streaming_handler(state: &AppState, req: &TtsRequest) -> Respon
                 Ok(b) => {
                     if ptx.send(Ok(b)).await.is_err() { return; }
                 }
-                Err(_) => return,
+                Err(e) => {
+                    // 透传错误到客户端（体流以错误终止，客户端可见截断/失败而非静默 200）
+                    let _ = ptx.send(Err(e)).await;
+                    return;
+                }
             }
         }
     });

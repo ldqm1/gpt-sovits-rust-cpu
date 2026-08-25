@@ -89,7 +89,7 @@ impl RefFeatureModel {
             raw32
         };
         let mag = audio::magnitude_spectrogram(&y, 2048, 640, 2048, false);
-        eprintln!("[REF] raw32={} maxx={} mag.len={}", raw32_len, maxx, mag.len());
+        crate::logd!(2, "[REF] raw32={} maxx={} mag.len={}", raw32_len, maxx, mag.len());
         // 3) fbank 已在上方提前计算 -> eres2net -> sv_emb [20480]
         let frames = fb.len() / 80;
         let fb_t = Tensor::from_array(Array::from_shape_vec((1usize, frames, 80), fb)?)?;

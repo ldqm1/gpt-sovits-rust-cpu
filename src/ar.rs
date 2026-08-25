@@ -361,6 +361,8 @@ impl ArModel {
             let argmax_stop = !stop && std::env::var("AR_EARLY_STOP").map(|v| v != "0").unwrap_or(true)
                 && !(min_len > 0 && gen_len < min_len);
             if argmax_stop {
+                // 平局时 max_by 取"最后" vs torch argmax 取"第一"——原始 logits 平局概率近零（float32 连续值），
+                // 且仅 EOS 平局才影响判停，Meet-zero 风险，不做特殊处理（记录性说明）。
                 let argmax_is_eos = cur_logits
                     .iter()
                     .enumerate()
@@ -528,6 +530,8 @@ impl ArModel {
             let argmax_stop = !stop && std::env::var("AR_EARLY_STOP").map(|v| v != "0").unwrap_or(true)
                 && !(min_len > 0 && gen_len < min_len);
             if argmax_stop {
+                // 平局时 max_by 取"最后" vs torch argmax 取"第一"——原始 logits 平局概率近零（float32 连续值），
+                // 且仅 EOS 平局才影响判停，Meet-zero 风险，不做特殊处理（记录性说明）。
                 let argmax_is_eos = cur_logits
                     .iter()
                     .enumerate()

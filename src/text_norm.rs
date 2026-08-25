@@ -1,4 +1,8 @@
 //! 中文文本规范化（复刻 zh_normalization：日期/时间/电话/温度/量词/数学/数字）
+//!
+//! 已知上游怪癖（忠实复刻、非本实现缺陷；若上游修复需同步）：
+//! - `5mm` → `五米米`（单位 mm 先替换为 米，后续 m 再替换一次）
+//! - `2024/5/1` → `五分之二千零二十四每一`（RE_DATE2 与 RE_FRAC 竞争，`/` 后处理为 每）
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use regex::Regex;
