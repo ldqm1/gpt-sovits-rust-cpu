@@ -78,8 +78,8 @@ impl RefFeatureModel {
         let (_s2, codes) = out2[0].try_extract_tensor::<i64>()?;
         let prompt_semantic: Vec<i64> = codes.iter().copied().collect();
         // 2) 32k 路径: raw32 = resample(audio, sr, 32000)；归一化 + STFT refer_spec
-        // hop=320：与 sovits_decode.onnx 的 ref_enc/ssl_proj 导出约定一致（s2.json hop=640 仅数据配置，
-        // 强行 640 令 refer 帧数变奇 → ssl_proj Conv(stride=2) 崩溃；320 帧数 638 偶数稳定）
+        // hop=640 center=false：对齐上游 get_spepc（s2.json hop_length=640），帧数 317 与 Python/黄金一致。
+        // （曾用 320/无条件 pad → 帧数 638/319 ≠ Python 317 → refer_spec 数值偏移、ssl_proj 偶发崩溃）
         let raw32 = audio::resample_simple(&audio_raw, sr, 32000);
         let raw32_len = raw32.len();
         let maxx = raw32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
@@ -88,7 +88,7 @@ impl RefFeatureModel {
         } else {
             raw32
         };
-        let mag = audio::magnitude_spectrogram(&y, 2048, 320, 2048, false);
+        let mag = audio::magnitude_spectrogram(&y, 2048, 640, 2048, false);
         eprintln!("[REF] raw32={} maxx={} mag.len={}", raw32_len, maxx, mag.len());
         // 3) fbank 已在上方提前计算 -> eres2net -> sv_emb [20480]
         let frames = fb.len() / 80;

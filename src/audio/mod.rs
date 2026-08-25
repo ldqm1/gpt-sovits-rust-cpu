@@ -202,33 +202,36 @@ pub fn resample_simple(input: &[f32], orig_freq: u32, new_freq: u32) -> Vec<f32>
     out
 }
 
-/// STFT（复刻 torch.stft 常用路径）：reflect pad + hann 窗 + 逐 frame FFT
-/// 注意：当前 onnx 导出（sovits_decode.onnx）的 ssl_proj Conv(stride=2) 要求 refer 帧数为偶数，
-/// 无条件 pad 保证常见参考长度产出偶数帧（torch 训练数据加载亦 pad 对齐）。center=false 的
-/// 精确无 pad 会让参考帧数变奇 → /ssl_proj/Conv 崩溃（实测 hop=640 或 320+center=false 均崩）。
+/// STFT（复刻 torch.stft）：center=true 时 reflect pad，center=false 不 pad
 /// 返回 [frames, n_fft/2+1] 复数（实部、虚部分别输出）
+/// 注意：对齐 torch 帧数公式（Python get_spepc center=False, hop=640 → 317 帧）；
+/// 无条件 pad 会多 (n_fft-hop) 帧 → 与 Python/REF_side.npz 黄金 319/317 不符。
 pub fn stft_frames(
     input: &[f32],
     n_fft: usize,
     hop: usize,
     win: usize,
-    _center: bool,
+    center: bool,
 ) -> Vec<(f32, f32)> {
     use rustfft::{FftPlanner, num_complex::Complex};
     // 1) hann window（与 torch.hann_window 一致，periodic len=win；缓存复用）
     let win_v = hann_window(win);
-    // 2) reflect pad：左右各 (n_fft - hop)/2（torch reflect: 左= input[pad..=1]反向，右= input[L-2 ..=0]反向）
-    let pad = (n_fft - hop) / 2;
-    let mut y = Vec::with_capacity(input.len() + 2 * pad);
-    for i in (1..=pad).rev() { y.push(input[i.min(input.len().saturating_sub(1))]); }
-    y.extend_from_slice(input);
-    if input.len() >= 2 {
-        for i in (0..pad).rev() {
-            let idx = input.len() - 2 - i.min(input.len() - 2);
-            y.push(input[idx]);
+    // 2) center=true: reflect pad；center=false: 不 pad（torch 语义）
+    let mut y: Vec<f32> = Vec::with_capacity(input.len() + if center { 2 * ((n_fft - hop) / 2) } else { 0 });
+    if center {
+        let pad = (n_fft - hop) / 2;
+        for i in (1..=pad).rev() { y.push(input[i.min(input.len().saturating_sub(1))]); }
+        y.extend_from_slice(input);
+        if input.len() >= 2 {
+            for i in (0..pad).rev() {
+                let idx = input.len() - 2 - i.min(input.len() - 2);
+                y.push(input[idx]);
+            }
+        } else {
+            for _ in 0..pad { y.push(input[0]); }
         }
     } else {
-        for _ in 0..pad { y.push(input[0]); }
+        y.extend_from_slice(input);
     }
     // 3) 逐帧 FFT
     let mut planner = FftPlanner::<f32>::new();
