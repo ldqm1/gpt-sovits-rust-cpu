@@ -168,6 +168,22 @@ fn transcode_ffmpeg(samples: &[i16], sr: u32, codec_args: &[&str]) -> anyhow::Re
 }
 
 // ---------- /tts ----------
+/// 请求参数校验：非法 media_type / text_split_method / 空 lang 返回 400（而非静默降级）
+fn validate_req(req: &TtsRequest) -> Result<()> {
+    const MEDIA: [&str; 4] = ["wav", "raw", "aac", "ogg"];
+    const SPLIT: [&str; 2] = ["cut5", "cut0"];
+    if !MEDIA.contains(&req.media_type.as_str()) {
+        anyhow::bail!("media_type 非法: {:?}（可选 wav/raw/aac/ogg）", req.media_type);
+    }
+    if !SPLIT.contains(&req.text_split_method.as_str()) {
+        anyhow::bail!("text_split_method 非法: {:?}（可选 cut5/cut0）", req.text_split_method);
+    }
+    if req.text_lang.is_empty() {
+        anyhow::bail!("text_lang 不能为空");
+    }
+    Ok(())
+}
+
 #[axum::debug_handler]
 async fn tts_handler(State(state): State<AppState>, Json(req): Json<TtsRequest>) -> Response {
     crate::logd!(1, "[REQ] /tts streaming={} media={} text_len={} seed={} top_k={} top_p={} temp={} rp={} speed={}",
@@ -176,6 +192,13 @@ async fn tts_handler(State(state): State<AppState>, Json(req): Json<TtsRequest>)
     crate::logd!(2, "[REQ] ref_audio_path={:?} prompt_text={:?} prompt_lang={:?} text_lang={:?} split={:?}",
         req.ref_audio_path, req.prompt_text, req.prompt_lang, req.text_lang, req.text_split_method);
     crate::logd!(2, "[REQ] text={:?}", req.text);
+    if let Err(e) = validate_req(&req) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"message": "invalid request", "Exception": e.to_string()})),
+        )
+            .into_response();
+    }
     if req.streaming_mode {
         run_tts_streaming_handler(&state, &req).await
     } else {
@@ -184,7 +207,14 @@ async fn tts_handler(State(state): State<AppState>, Json(req): Json<TtsRequest>)
 }
 
 async fn tts_get_handler(State(state): State<AppState>, Query(req): Query<TtsRequest>) -> Response {
-    eprintln!("[DBG] GET /tts streaming_mode={} media={}", req.streaming_mode, req.media_type);
+    crate::logd!(1, "[REQ] GET /tts streaming={} media={} text_len={}", req.streaming_mode, req.media_type, req.text.chars().count());
+    if let Err(e) = validate_req(&req) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"message": "invalid request", "Exception": e.to_string()})),
+        )
+            .into_response();
+    }
     if req.streaming_mode {
         run_tts_streaming_handler(&state, &req).await
     } else {
